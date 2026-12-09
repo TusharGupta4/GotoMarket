@@ -240,6 +240,17 @@ func ApplyInstitutionalContacts(l *Lead, contacts []InstitutionalContact) {
 			l.ContactTitle = c.Title
 		}
 		if c.SourceURL != "" {
+			method := "edu_institutional_page"
+			if strings.HasSuffix(strings.ToLower(c.SourceURL), ".pdf") {
+				method = "edu_pdf_notice"
+			}
+			if c.Email != "" {
+				recordContactProvenance(l, "emails", leadweb.ContactEvidence{
+					Value:     c.Email,
+					SourceURL: c.SourceURL,
+					Method:    method,
+				})
+			}
 			setLeadFieldProvenance(l, map[string]any{
 				"institutional_contact_source": c.SourceURL,
 				"institutional_contact_quote":  trimQuote(c.Quote, 180),

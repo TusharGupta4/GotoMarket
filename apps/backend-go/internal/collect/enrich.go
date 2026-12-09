@@ -75,6 +75,8 @@ func EnrichFromWebsites(ctx context.Context, w Web, leads []*Lead, batchSize int
 			if len(r.Emails) > 0 && !l.HasEmail() {
 				l.Email = r.Emails[0]
 			}
+			recordContactProvenance(l, "emails", r.EmailProvenance...)
+			recordContactProvenance(l, "phones", r.PhoneProvenance...)
 			if r.Social.LinkedIn != "" && !l.HasLinkedin() {
 				l.LinkedinURL = r.Social.LinkedIn
 			}

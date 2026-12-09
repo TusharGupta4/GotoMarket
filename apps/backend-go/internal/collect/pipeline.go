@@ -1765,6 +1765,48 @@ func (j *job) verifySingleProfileWebsite(ctx context.Context, l *Lead) {
 		}
 	}
 	setLeadFieldProvenance(l, patch)
+	recordContactProvenance(l, "emails", sc.EmailProvenance...)
+	recordContactProvenance(l, "phones", sc.PhoneProvenance...)
+}
+
+func recordContactProvenance(l *Lead, bucket string, evs ...leadweb.ContactEvidence) {
+	if l == nil || len(evs) == 0 {
+		return
+	}
+	prov := parseFieldProvenance(l.FieldProvenance)
+	if prov == nil {
+		prov = map[string]any{}
+	}
+	cp, _ := prov["contact_provenance"].(map[string]any)
+	if cp == nil {
+		cp = map[string]any{}
+	}
+	bm, _ := cp[bucket].(map[string]any)
+	if bm == nil {
+		bm = map[string]any{}
+	}
+	changed := false
+	for _, ev := range evs {
+		k := strings.TrimSpace(ev.Value)
+		if bucket == "emails" {
+			k = strings.ToLower(k)
+		}
+		if k == "" || (ev.SourceURL == "" && ev.Method == "") {
+			continue
+		}
+		if _, exists := bm[k]; !exists {
+			bm[k] = map[string]any{
+				"source_url": ev.SourceURL,
+				"method":     ev.Method,
+			}
+			changed = true
+		}
+	}
+	if !changed {
+		return
+	}
+	cp[bucket] = bm
+	setLeadFieldProvenance(l, map[string]any{"contact_provenance": cp})
 }
 
 func samePhoneDigits(a, b string) bool {
@@ -1889,6 +1931,21 @@ func mergeLeadInto(dst, src *Lead) {
 	}
 	if len(patch) > 0 {
 		setLeadFieldProvenance(dst, patch)
+	}
+	if cpSrc, ok := pSrc["contact_provenance"].(map[string]any); ok {
+		for _, bucket := range []string{"emails", "phones"} {
+			if bm, ok := cpSrc[bucket].(map[string]any); ok {
+				var evs []leadweb.ContactEvidence
+				for val, rawEntry := range bm {
+					if m, ok := rawEntry.(map[string]any); ok {
+						su, _ := m["source_url"].(string)
+						mt, _ := m["method"].(string)
+						evs = append(evs, leadweb.ContactEvidence{Value: val, SourceURL: su, Method: mt})
+					}
+				}
+				recordContactProvenance(dst, bucket, evs...)
+			}
+		}
 	}
 }
 

@@ -184,3 +184,33 @@ func TestDedupeMergesSecondaryContactsAndPreservesBetterPrimary(t *testing.T) {
 		t.Fatalf("expected raw_source_name provenance preserved, got %v", prov["raw_source_name"])
 	}
 }
+
+func TestScanSiteRecordsPerContactSourceAndMethod(t *testing.T) {
+	site := "https://example.edu.in"
+	pages := map[string]string{
+		"https://example.edu.in":         `<html><body><a href="mailto:info@example.edu.in">Email</a></body></html>`,
+		"https://example.edu.in/contact": `<html><body><p>Call us at 022-25580854</p><a href="mailto:coe@example.edu.in">CoE</a></body></html>`,
+	}
+	sc := leadweb.ScanSite(site, func(u string) (string, bool) {
+		p, ok := pages[u]
+		return p, ok
+	})
+	if len(sc.EmailProvenance) < 2 || len(sc.PhoneProvenance) < 1 {
+		t.Fatalf("expected per-contact provenance, emails=%+v phones=%+v", sc.EmailProvenance, sc.PhoneProvenance)
+	}
+	l := NewLead(Lead{Company: "Example Univ", Website: site})
+	recordContactProvenance(l, "emails", sc.EmailProvenance...)
+	recordContactProvenance(l, "phones", sc.PhoneProvenance...)
+	prov := parseFieldProvenance(l.FieldProvenance)
+	cp, _ := prov["contact_provenance"].(map[string]any)
+	emailsMap, _ := cp["emails"].(map[string]any)
+	coe, _ := emailsMap["coe@example.edu.in"].(map[string]any)
+	if coe["source_url"] != "https://example.edu.in/contact" || coe["method"] != "mailto_link" {
+		t.Fatalf("unexpected coe provenance: %+v", coe)
+	}
+	phonesMap, _ := cp["phones"].(map[string]any)
+	ph, _ := phonesMap["022-25580854"].(map[string]any)
+	if ph["source_url"] != "https://example.edu.in/contact" || ph["method"] != "text_regex" {
+		t.Fatalf("unexpected phone provenance: %+v", ph)
+	}
+}

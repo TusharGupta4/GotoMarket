@@ -255,12 +255,21 @@ type SocialLinks struct {
 	Instagram string `json:"instagram"`
 }
 
+// ContactEvidence records the exact source page URL and extraction method for a contact.
+type ContactEvidence struct {
+	Value     string `json:"value"`
+	SourceURL string `json:"source_url"`
+	Method    string `json:"method"`
+}
+
 // SiteContacts is what ScanSite found (legacy _scrape_via_http result).
 type SiteContacts struct {
-	Phones      []string    `json:"phones"`
-	Emails      []string    `json:"emails"`
-	Social      SocialLinks `json:"social"`
-	Description string      `json:"description"`
+	Phones          []string          `json:"phones"`
+	Emails          []string          `json:"emails"`
+	PhoneProvenance []ContactEvidence `json:"phone_provenance,omitempty"`
+	EmailProvenance []ContactEvidence `json:"email_provenance,omitempty"`
+	Social          SocialLinks       `json:"social"`
+	Description     string            `json:"description"`
 }
 
 // sitePhones is website_scraper._extract_phones.
@@ -315,6 +324,31 @@ func telPhones(n *html.Node) []string {
 // meta description from the home page. At most five phones and five emails.
 func ScanSite(siteURL string, fetch func(pageURL string) (html string, ok bool)) SiteContacts {
 	var res SiteContacts
+	seenPhone := map[string]bool{}
+	seenEmail := map[string]bool{}
+	addPhone := func(val, pageURL, method string) {
+		val = pyStrip(val)
+		if val == "" {
+			return
+		}
+		res.Phones = append(res.Phones, val)
+		if !seenPhone[val] && len(res.PhoneProvenance) < 10 {
+			seenPhone[val] = true
+			res.PhoneProvenance = append(res.PhoneProvenance, ContactEvidence{Value: val, SourceURL: pageURL, Method: method})
+		}
+	}
+	addEmail := func(val, pageURL, method string) {
+		val = pyStrip(val)
+		if val == "" {
+			return
+		}
+		res.Emails = append(res.Emails, val)
+		low := strings.ToLower(val)
+		if !seenEmail[low] && len(res.EmailProvenance) < 10 {
+			seenEmail[low] = true
+			res.EmailProvenance = append(res.EmailProvenance, ContactEvidence{Value: val, SourceURL: pageURL, Method: method})
+		}
+	}
 	for _, p := range sitePagesToScan {
 		pageURL := siteURL
 		if p != "" {
@@ -326,21 +360,31 @@ func ScanSite(siteURL string, fetch func(pageURL string) (html string, ok bool))
 		}
 		doc := parseHTML(src)
 		plain := getText(doc, " ")
-		res.Phones = append(res.Phones, sitePhones(plain)...)
-		res.Phones = append(res.Phones, telPhones(doc)...)
+		for _, ph := range sitePhones(plain) {
+			addPhone(ph, pageURL, "text_regex")
+		}
+		for _, ph := range telPhones(doc) {
+			addPhone(ph, pageURL, "tel_link")
+		}
 		if len(res.Phones) == 0 {
 			for _, f := range footerBlocks(doc) {
-				res.Phones = append(res.Phones, sitePhones(getText(f, " "))...)
-				res.Phones = append(res.Phones, telPhones(f)...)
+				for _, ph := range sitePhones(getText(f, " ")) {
+					addPhone(ph, pageURL, "footer_regex")
+				}
+				for _, ph := range telPhones(f) {
+					addPhone(ph, pageURL, "footer_tel")
+				}
 			}
 		}
-		res.Emails = append(res.Emails, siteEmails(plain)...)
+		for _, em := range siteEmails(plain) {
+			addEmail(em, pageURL, "text_regex")
+		}
 		for _, h := range anchorsWithHref(doc) {
 			if strings.HasPrefix(h, "mailto:") {
 				e := strings.ReplaceAll(h, "mailto:", "")
 				e = pyStrip(strings.SplitN(e, "?", 2)[0])
 				if IsPlausibleEmail(e) {
-					res.Emails = append(res.Emails, e)
+					addEmail(e, pageURL, "mailto_link")
 				}
 			}
 		}
