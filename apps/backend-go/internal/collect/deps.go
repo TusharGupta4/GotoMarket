@@ -76,19 +76,24 @@ type Emitter interface {
 
 // Knobs are the env tunables legacy read per run (os.getenv); see config.CollectFrom.
 type Knobs struct {
-	RegistrySourceCap    int           // REGISTRY_SOURCE_CAP (20)
-	DMBudget             int           // DM_DISCOVERY_BUDGET (15)
-	EmailWaterfallBudget int           // EMAIL_WATERFALL_BUDGET (15)
-	DeliverabilityBudget int           // DELIVERABILITY_BUDGET (20)
-	SourceReliability    bool          // SOURCE_RELIABILITY_RANKING (false)
-	ModernProfiles       bool          // COLLECT_MODERN_PROFILES (true in production worker, false in legacy vectors)
-	SearchTimeout        time.Duration // DDG_SEARCH_TIMEOUT (25 s)
-	StrategyTimeout      time.Duration // 180 s
+	RegistrySourceCap       int           // REGISTRY_SOURCE_CAP (20)
+	DMBudget                int           // DM_DISCOVERY_BUDGET (15)
+	DMStageTimeout          time.Duration // DM_STAGE_TIMEOUT_S (90 s)
+	CrossLinkedBudget       int           // CROSSLINKED_BUDGET (5)
+	CrossLinkedStageTimeout time.Duration // CROSSLINKED_STAGE_TIMEOUT_S (60 s)
+	EmailWaterfallBudget    int           // EMAIL_WATERFALL_BUDGET (15)
+	DeliverabilityBudget    int           // DELIVERABILITY_BUDGET (20)
+	SourceReliability       bool          // SOURCE_RELIABILITY_RANKING (false)
+	ModernProfiles          bool          // COLLECT_MODERN_PROFILES (true in production worker, false in legacy vectors)
+	SearchTimeout           time.Duration // DDG_SEARCH_TIMEOUT (25 s)
+	StrategyTimeout         time.Duration // 180 s
 }
 
 // DefaultKnobs are the legacy defaults.
 func DefaultKnobs() Knobs {
-	return Knobs{RegistrySourceCap: 20, DMBudget: 15, EmailWaterfallBudget: 15, DeliverabilityBudget: 20,
+	return Knobs{RegistrySourceCap: 20, DMBudget: 15, DMStageTimeout: 90 * time.Second,
+		CrossLinkedBudget: 5, CrossLinkedStageTimeout: 60 * time.Second,
+		EmailWaterfallBudget: 15, DeliverabilityBudget: 20,
 		SearchTimeout: 25 * time.Second, StrategyTimeout: 180 * time.Second}
 }
 

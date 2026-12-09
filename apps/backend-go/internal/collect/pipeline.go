@@ -2158,9 +2158,17 @@ func (j *job) decisionMakersStage(ctx context.Context, scored []*Lead) error {
 	if profileActive && dmBudget > 8 {
 		dmBudget = 8
 	}
+	dmStart := time.Now()
 	cands = slice2(cands, dmBudget)
+	found := 0
 	if len(cands) > 0 {
-		EnrichDecisionMakers(ctx, j.r.Web, j.sleep, cands, 2, 2)
+		dmCtx := ctx
+		var cancel context.CancelFunc
+		if j.r.Knobs.DMStageTimeout > 0 {
+			dmCtx, cancel = context.WithTimeout(ctx, j.r.Knobs.DMStageTimeout)
+			defer cancel()
+		}
+		EnrichDecisionMakers(dmCtx, j.r.Web, j.sleep, cands, 2, 2)
 		if !profileActive {
 			var fallback []*Lead
 			for _, l := range cands {
@@ -2169,7 +2177,10 @@ func (j *job) decisionMakersStage(ctx context.Context, scored []*Lead) error {
 				}
 			}
 			for _, l := range slice2(fallback, 5) {
-				people, err := j.r.Discovery.DecisionMakers(ctx, l.Company, 3)
+				if dmCtx.Err() != nil {
+					break
+				}
+				people, err := j.r.Discovery.DecisionMakers(dmCtx, l.Company, 3)
 				if err != nil || len(people) == 0 {
 					continue
 				}
@@ -2186,7 +2197,6 @@ func (j *job) decisionMakersStage(ctx context.Context, scored []*Lead) error {
 				}
 			}
 		}
-		found := 0
 		for _, l := range cands {
 			if l.DecisionMakers != "" {
 				found++
@@ -2200,7 +2210,17 @@ func (j *job) decisionMakersStage(ctx context.Context, scored []*Lead) error {
 			l.ScoreTier = leadscore.Tier(l.Score)
 		}
 	}
-	return j.completeStage(ctx, id, StageResult{InputCount: len(scored), OutputCount: len(scored)})
+	return j.completeStage(ctx, id, StageResult{
+		InputCount:  len(scored),
+		OutputCount: len(scored),
+		Details: pyDumps(dict{
+			{"attempted", len(cands)},
+			{"found", found},
+			{"budget", dmBudget},
+			{"timeout_s", int(j.r.Knobs.DMStageTimeout.Seconds())},
+			{"elapsed_ms", time.Since(dmStart).Milliseconds()},
+		}),
+	})
 }
 
 // ── email waterfall ─────────────────────────────────────────────────────────
@@ -2307,18 +2327,29 @@ func (j *job) crosslinkedStage(ctx context.Context, scored []*Lead) error {
 			cands = append(cands, l)
 		}
 	}
+	clStart := time.Now()
 	limit := 10
 	profileActive := j.profile != nil && !j.profile.IsLegacyDefault
-	if profileActive {
+	if j.r.Knobs.CrossLinkedBudget > 0 {
+		limit = j.r.Knobs.CrossLinkedBudget
+	} else if profileActive {
 		limit = 5
 	}
 	cands = slice2(cands, limit)
+	clCtx := ctx
+	var clCancel context.CancelFunc
+	if j.r.Knobs.CrossLinkedStageTimeout > 0 {
+		clCtx, clCancel = context.WithTimeout(ctx, j.r.Knobs.CrossLinkedStageTimeout)
+		defer clCancel()
+	}
 	found := 0
+	attempted := 0
 	for _, l := range cands {
-		if ctx.Err() != nil {
+		if clCtx.Err() != nil {
 			break
 		}
-		res, err := j.r.Enrich.Provider(ctx, j.ws, "crosslinked", l)
+		attempted++
+		res, err := j.r.Enrich.Provider(clCtx, j.ws, "crosslinked", l)
 		if err != nil {
 			continue
 		}
@@ -2340,10 +2371,20 @@ func (j *job) crosslinkedStage(ctx context.Context, scored []*Lead) error {
 				found++
 			}
 		}
-		_ = j.sleep(ctx, 500*time.Millisecond)
+		_ = j.sleep(clCtx, 500*time.Millisecond)
 	}
 	j.progress("crosslinked", fmt.Sprintf("🔗 Found LinkedIn people for %d/%d leads", found, len(cands)))
-	return j.completeStage(ctx, id, StageResult{InputCount: len(scored), OutputCount: len(scored)})
+	return j.completeStage(ctx, id, StageResult{
+		InputCount:  len(scored),
+		OutputCount: len(scored),
+		Details: pyDumps(dict{
+			{"attempted", attempted},
+			{"found", found},
+			{"budget", limit},
+			{"timeout_s", int(j.r.Knobs.CrossLinkedStageTimeout.Seconds())},
+			{"elapsed_ms", time.Since(clStart).Milliseconds()},
+		}),
+	})
 }
 
 func applyProfileCrossLinked(l *Lead, fields map[string]any) bool {

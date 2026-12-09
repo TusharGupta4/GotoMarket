@@ -109,6 +109,8 @@ func liveCollectDeps(cfg config.Config, pool *pgxpool.Pool, log *slog.Logger, ge
 	}
 	knobs := collect.DefaultKnobs()
 	knobs.RegistrySourceCap, knobs.DMBudget = cs.RegistrySourceCap, cs.DMBudget
+	knobs.DMStageTimeout = cs.DMStageTimeout
+	knobs.CrossLinkedBudget, knobs.CrossLinkedStageTimeout = cs.CrossLinkedBudget, cs.CrossLinkedStageTimeout
 	knobs.EmailWaterfallBudget, knobs.DeliverabilityBudget = cs.EmailWaterfallBudget, cs.DeliverabilityBudget
 	knobs.SourceReliability, knobs.SearchTimeout = cs.SourceReliability, cs.SearchTimeout
 	knobs.ModernProfiles = cs.ModernProfiles

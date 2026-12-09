@@ -238,3 +238,78 @@ func TestShouldNeedsReviewWebsiteAcrossTLDs(t *testing.T) {
 		t.Fatal("foreign_rep_office must remain blocked from needs_review")
 	}
 }
+
+type slowDMWeb struct{}
+
+func (slowDMWeb) Search(ctx context.Context, _ string, _ int) []leadweb.Hit {
+	select {
+	case <-ctx.Done():
+		return nil
+	case <-time.After(250 * time.Millisecond):
+		return nil
+	}
+}
+func (slowDMWeb) Fetch(_ context.Context, _ string, _ int, _ time.Duration) (string, bool) {
+	return "", false
+}
+
+type slowCrossLinkedEnricher struct{ calls int }
+
+func (s *slowCrossLinkedEnricher) Waterfall(context.Context, string, *Lead) error { return nil }
+func (s *slowCrossLinkedEnricher) Deliverability(context.Context, string, *Lead) (bool, string, bool) {
+	return true, "", true
+}
+func (s *slowCrossLinkedEnricher) Disposable(string) bool { return false }
+func (s *slowCrossLinkedEnricher) HasMX(context.Context, string) bool {
+	return false
+}
+func (s *slowCrossLinkedEnricher) PickBestEmail(context.Context, []string) (string, string, *bool) {
+	return "", "", nil
+}
+func (s *slowCrossLinkedEnricher) VerifyEmail(context.Context, string) *bool { return nil }
+func (s *slowCrossLinkedEnricher) Provider(ctx context.Context, _, _ string, _ *Lead) (ProviderResult, error) {
+	s.calls++
+	select {
+	case <-ctx.Done():
+		return ProviderResult{}, ctx.Err()
+	case <-time.After(120 * time.Millisecond):
+		return ProviderResult{}, nil
+	}
+}
+
+func TestDecisionMakersAndCrossLinkedBudgetsAndTimeouts(t *testing.T) {
+	k := DefaultKnobs()
+	k.DMBudget = 2
+	k.DMStageTimeout = 80 * time.Millisecond
+	k.CrossLinkedBudget = 2
+	k.CrossLinkedStageTimeout = 60 * time.Millisecond
+
+	en := &slowCrossLinkedEnricher{}
+	j := &job{
+		profile: searchprofile.PresetEducationICloudEMS(),
+		ledger:  &fakeLedger{},
+		r: &Runner{
+			Knobs:  k,
+			Web:    slowDMWeb{},
+			Enrich: en,
+		},
+	}
+	scored := []*Lead{
+		NewLead(Lead{Company: "Inst A", Score: 60, ScoreTier: "warm"}),
+		NewLead(Lead{Company: "Inst B", Score: 60, ScoreTier: "warm"}),
+		NewLead(Lead{Company: "Inst C", Score: 60, ScoreTier: "warm"}),
+	}
+	start := time.Now()
+	if err := j.decisionMakersStage(context.Background(), scored); err != nil {
+		t.Fatalf("decisionMakersStage err: %v", err)
+	}
+	if time.Since(start) > 1*time.Second {
+		t.Fatalf("decisionMakersStage exceeded timeout budget: %v", time.Since(start))
+	}
+	if err := j.crosslinkedStage(context.Background(), scored); err != nil {
+		t.Fatalf("crosslinkedStage err: %v", err)
+	}
+	if en.calls > 2 {
+		t.Fatalf("expected crosslinkedStage capped at budget=2, got %d calls", en.calls)
+	}
+}

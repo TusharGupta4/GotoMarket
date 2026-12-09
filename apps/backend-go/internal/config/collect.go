@@ -24,10 +24,13 @@ type CollectSettings struct {
 	NativeProbe   bool // GO_NATIVE_SOURCE_PROBE
 	HealthEnforce bool // SOURCE_HEALTH_ENFORCE (the live-job health gate)
 
-	RegistrySourceCap    int           // REGISTRY_SOURCE_CAP (20)
-	DMBudget             int           // DM_DISCOVERY_BUDGET (15)
-	EmailWaterfallBudget int           // EMAIL_WATERFALL_BUDGET (15)
-	DeliverabilityBudget int           // DELIVERABILITY_BUDGET (20)
+	RegistrySourceCap       int           // REGISTRY_SOURCE_CAP (20)
+	DMBudget                int           // DM_DISCOVERY_BUDGET (15)
+	DMStageTimeout          time.Duration // DM_STAGE_TIMEOUT_S (90)
+	CrossLinkedBudget       int           // CROSSLINKED_BUDGET (5)
+	CrossLinkedStageTimeout time.Duration // CROSSLINKED_STAGE_TIMEOUT_S (60)
+	EmailWaterfallBudget    int           // EMAIL_WATERFALL_BUDGET (15)
+	DeliverabilityBudget    int           // DELIVERABILITY_BUDGET (20)
 	SourceReliability    bool          // SOURCE_RELIABILITY_RANKING (false)
 	ModernProfiles       bool          // COLLECT_MODERN_PROFILES (true)
 	SearchTimeout        time.Duration // DDG_SEARCH_TIMEOUT seconds (25)
@@ -36,7 +39,9 @@ type CollectSettings struct {
 // LoadCollect reads the settings strictly.
 func LoadCollect(get func(string) string) (CollectSettings, error) {
 	get = AllNative(get) // retired flags read as on
-	s := CollectSettings{RegistrySourceCap: 20, DMBudget: 15, EmailWaterfallBudget: 15, DeliverabilityBudget: 20,
+	s := CollectSettings{RegistrySourceCap: 20, DMBudget: 15, DMStageTimeout: 90 * time.Second,
+		CrossLinkedBudget: 5, CrossLinkedStageTimeout: 60 * time.Second,
+		EmailWaterfallBudget: 15, DeliverabilityBudget: 20,
 		ModernProfiles: true, SearchTimeout: 25 * time.Second}
 	if v, err := boolVar(get, "COLLECT_MODERN_PROFILES", true); err != nil {
 		return s, err
@@ -65,6 +70,7 @@ func LoadCollect(get func(string) string) (CollectSettings, error) {
 	}{
 		{&s.RegistrySourceCap, "REGISTRY_SOURCE_CAP"},
 		{&s.DMBudget, "DM_DISCOVERY_BUDGET"},
+		{&s.CrossLinkedBudget, "CROSSLINKED_BUDGET"},
 		{&s.EmailWaterfallBudget, "EMAIL_WATERFALL_BUDGET"},
 		{&s.DeliverabilityBudget, "DELIVERABILITY_BUDGET"},
 	} {
@@ -76,12 +82,21 @@ func LoadCollect(get func(string) string) (CollectSettings, error) {
 			*f.dst = n
 		}
 	}
-	if v := strings.TrimSpace(get("DDG_SEARCH_TIMEOUT")); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n <= 0 {
-			return s, fmt.Errorf("config: DDG_SEARCH_TIMEOUT=%q: not a positive integer", v)
+	for _, d := range []struct {
+		dst *time.Duration
+		key string
+	}{
+		{&s.SearchTimeout, "DDG_SEARCH_TIMEOUT"},
+		{&s.DMStageTimeout, "DM_STAGE_TIMEOUT_S"},
+		{&s.CrossLinkedStageTimeout, "CROSSLINKED_STAGE_TIMEOUT_S"},
+	} {
+		if v := strings.TrimSpace(get(d.key)); v != "" {
+			n, err := strconv.Atoi(v)
+			if err != nil || n <= 0 {
+				return s, fmt.Errorf("config: %s=%q: not a positive integer", d.key, v)
+			}
+			*d.dst = time.Duration(n) * time.Second
 		}
-		s.SearchTimeout = time.Duration(n) * time.Second
 	}
 	return s, nil
 }
