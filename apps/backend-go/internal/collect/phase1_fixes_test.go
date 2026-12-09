@@ -142,3 +142,45 @@ func TestSamePhoneDigitsRespectsSTDVsMobile(t *testing.T) {
 		t.Fatal("080 STD landline must not collide with bare 10-digit mobile")
 	}
 }
+
+func TestDedupeMergesSecondaryContactsAndPreservesBetterPrimary(t *testing.T) {
+	prof := &searchprofile.SearchProfile{}
+	a := NewLead(Lead{
+		Company:         "REVA University",
+		Website:         "https://www.reva.edu.in",
+		Email:           "admissions@reva.edu.in",
+		EmailProvider:   "official_website",
+		Phone:           "080-46966966",
+		PhoneProvider:   "official_website",
+		FieldProvenance: `{"email_verified_on_site":true,"phone_verified_on_site":true}`,
+		SearchProfile:   prof,
+	})
+	b := NewLead(Lead{
+		Company:         "REVA University offers 100+ programmes",
+		Website:         "https://www.reva.edu.in",
+		Email:           "info@reva.edu.in",
+		EmailProvider:   "directory_unverified",
+		Phone:           "+91-9845012345",
+		SecondaryEmails: "coe@reva.edu.in",
+		FieldProvenance: `{"raw_source_name":"REVA University offers 100+ programmes"}`,
+		SearchProfile:   prof,
+	})
+	out := Dedupe([]*Lead{a, b}, DedupThreshold)
+	if len(out) != 1 {
+		t.Fatalf("expected 1 deduped lead, got %d", len(out))
+	}
+	got := out[0]
+	if got.Email != "admissions@reva.edu.in" {
+		t.Fatalf("verified primary email overwritten: %q", got.Email)
+	}
+	if !strings.Contains(got.SecondaryEmails, "info@reva.edu.in") || !strings.Contains(got.SecondaryEmails, "coe@reva.edu.in") {
+		t.Fatalf("expected secondary emails merged, got %q", got.SecondaryEmails)
+	}
+	if got.Phone != "080-46966966" || !strings.Contains(got.SecondaryPhones, "+91-9845012345") {
+		t.Fatalf("expected primary phone preserved and secondary phone merged, phone=%q secondary=%q", got.Phone, got.SecondaryPhones)
+	}
+	prov := parseFieldProvenance(got.FieldProvenance)
+	if prov["raw_source_name"] != "REVA University offers 100+ programmes" {
+		t.Fatalf("expected raw_source_name provenance preserved, got %v", prov["raw_source_name"])
+	}
+}

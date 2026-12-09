@@ -1806,20 +1806,69 @@ func dedupeLeadsByDomainAndRole(leads []*Lead) []*Lead {
 }
 
 func mergeLeadInto(dst, src *Lead) {
+	if dst == nil || src == nil || dst == src {
+		return
+	}
 	pDst := parseFieldProvenance(dst.FieldProvenance)
 	pSrc := parseFieldProvenance(src.FieldProvenance)
+	patch := map[string]any{}
+
 	srcEmailVer, _ := pSrc["email_verified_on_site"].(bool)
 	dstEmailVer, _ := pDst["email_verified_on_site"].(bool)
-	if src.Email != "" && (dst.Email == "" || (srcEmailVer && !dstEmailVer)) {
-		dst.Email = src.Email
-		dst.EmailConfidence = src.EmailConfidence
-		dst.EmailProvider = src.EmailProvider
+	if src.Email != "" {
+		if dst.Email == "" || (srcEmailVer && !dstEmailVer) {
+			if dst.Email != "" && !strings.EqualFold(dst.Email, src.Email) {
+				dst.SecondaryEmails = appendUniqueCSV(dst.SecondaryEmails, dst.Email, src.Email)
+			}
+			dst.Email = src.Email
+			dst.EmailConfidence = src.EmailConfidence
+			dst.EmailProvider = src.EmailProvider
+			if srcEmailVer {
+				patch["email_verified_on_site"] = true
+			}
+		} else if !strings.EqualFold(src.Email, dst.Email) {
+			dst.SecondaryEmails = appendUniqueCSV(dst.SecondaryEmails, src.Email, dst.Email)
+		}
 	}
+	for _, se := range splitCSVTrim(src.SecondaryEmails) {
+		if !strings.EqualFold(se, dst.Email) {
+			dst.SecondaryEmails = appendUniqueCSV(dst.SecondaryEmails, se, dst.Email)
+		}
+	}
+
 	srcPhoneVer, _ := pSrc["phone_verified_on_site"].(bool)
 	dstPhoneVer, _ := pDst["phone_verified_on_site"].(bool)
-	if src.Phone != "" && (dst.Phone == "" || (srcPhoneVer && !dstPhoneVer)) {
-		dst.Phone = src.Phone
-		dst.PhoneProvider = src.PhoneProvider
+	if src.Phone != "" {
+		if dst.Phone == "" || (srcPhoneVer && !dstPhoneVer) {
+			if dst.Phone != "" && !samePhoneDigits(dst.Phone, src.Phone) {
+				dst.SecondaryPhones = appendUniquePhoneCSV(dst.SecondaryPhones, dst.Phone, src.Phone)
+			}
+			dst.Phone = src.Phone
+			dst.PhoneProvider = src.PhoneProvider
+			if srcPhoneVer {
+				patch["phone_verified_on_site"] = true
+			}
+		} else if !samePhoneDigits(src.Phone, dst.Phone) {
+			dst.SecondaryPhones = appendUniquePhoneCSV(dst.SecondaryPhones, src.Phone, dst.Phone)
+		}
+	}
+	for _, sp := range splitCSVTrim(src.SecondaryPhones) {
+		if !samePhoneDigits(sp, dst.Phone) {
+			dst.SecondaryPhones = appendUniquePhoneCSV(dst.SecondaryPhones, sp, dst.Phone)
+		}
+	}
+
+	if dst.Website == "" && src.Website != "" {
+		dst.Website = src.Website
+	}
+	if dst.City == "" && src.City != "" {
+		dst.City = src.City
+	}
+	if dst.State == "" && src.State != "" {
+		dst.State = src.State
+	}
+	if dst.Address == "" && src.Address != "" {
+		dst.Address = src.Address
 	}
 	if dst.LinkedinURL == "" && src.LinkedinURL != "" {
 		dst.LinkedinURL = src.LinkedinURL
@@ -1833,6 +1882,57 @@ func mergeLeadInto(dst, src *Lead) {
 	if dst.Description == "" && src.Description != "" {
 		dst.Description = src.Description
 	}
+	for _, k := range []string{"raw_source_name", "institutional_contact_source", "institutional_contact_quote", "institutional_persona"} {
+		if pDst[k] == nil && pSrc[k] != nil {
+			patch[k] = pSrc[k]
+		}
+	}
+	if len(patch) > 0 {
+		setLeadFieldProvenance(dst, patch)
+	}
+}
+
+func splitCSVTrim(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	for _, p := range strings.Split(raw, ",") {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func appendUniqueCSV(existing, add, primary string) string {
+	add = strings.TrimSpace(add)
+	if add == "" || strings.EqualFold(add, primary) {
+		return existing
+	}
+	items := splitCSVTrim(existing)
+	for _, it := range items {
+		if strings.EqualFold(it, add) {
+			return existing
+		}
+	}
+	items = append(items, add)
+	return strings.Join(items, ", ")
+}
+
+func appendUniquePhoneCSV(existing, add, primary string) string {
+	add = strings.TrimSpace(add)
+	if add == "" || samePhoneDigits(add, primary) {
+		return existing
+	}
+	items := splitCSVTrim(existing)
+	for _, it := range items {
+		if samePhoneDigits(it, add) {
+			return existing
+		}
+	}
+	items = append(items, add)
+	return strings.Join(items, ", ")
 }
 
 func dedupRepeatedContacts(leads []*Lead) {

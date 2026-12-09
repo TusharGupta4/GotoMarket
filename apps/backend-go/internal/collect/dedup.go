@@ -43,8 +43,12 @@ func Dedupe(leads []*Lead, threshold int) []*Lead {
 	}
 	sort.SliceStable(leads, func(i, j int) bool { return score(leads[i]) > score(leads[j]) })
 	var unique []*Lead
-	seen := map[string][]string{}
-	seenIDs := map[string]bool{}
+	type seenName struct {
+		name string
+		lead *Lead
+	}
+	seen := map[string][]seenName{}
+	seenIDs := map[string]*Lead{}
 	identityOn := envFlag("COLLECT_DEDUP_DOMAIN_IDENTITY")
 	if !identityOn {
 		for _, l := range leads {
@@ -66,11 +70,11 @@ func Dedupe(leads []*Lead, threshold int) []*Lead {
 	}
 	for _, l := range leads {
 		role := l.TargetType
-		dup := false
+		var matched *Lead
 		cmpName := normForDedup(l)
-		for _, name := range seen[role] {
-			if TokenSortRatio(cmpName, name) >= threshold {
-				dup = true
+		for _, prev := range seen[role] {
+			if TokenSortRatio(cmpName, prev.name) >= threshold {
+				matched = prev.lead
 				break
 			}
 		}
@@ -78,20 +82,22 @@ func Dedupe(leads []*Lead, threshold int) []*Lead {
 		if identityOn {
 			ids = leadIdentityKeys(l)
 		}
-		if !dup {
+		if matched == nil {
 			for _, k := range ids {
-				if seenIDs[role+":"+k] {
-					dup = true
+				if prev := seenIDs[role+":"+k]; prev != nil {
+					matched = prev
 					break
 				}
 			}
 		}
-		if !dup {
+		if matched == nil {
 			unique = append(unique, l)
-			seen[role] = append(seen[role], cmpName)
+			seen[role] = append(seen[role], seenName{name: cmpName, lead: l})
 			for _, k := range ids {
-				seenIDs[role+":"+k] = true
+				seenIDs[role+":"+k] = l
 			}
+		} else {
+			mergeLeadInto(matched, l)
 		}
 	}
 	return unique
