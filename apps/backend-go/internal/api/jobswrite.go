@@ -2,7 +2,9 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -15,6 +17,7 @@ import (
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/httpx"
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/identity"
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/leadswrite"
+	"github.com/debpalash/OpenGTM/apps/backend-go/internal/postintel"
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/queue"
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/tenancy"
 )
@@ -33,6 +36,8 @@ const (
 
 var (
 	errJobsNotRetryable = errors.New("jobs: only failed or cancelled jobs can be retried")
+	errJobsNotPausable  = errors.New("jobs: only pending or running jobs can be paused")
+	errJobsNotResumable = errors.New("jobs: only paused jobs can be resumed")
 	errJobsQueue        = errors.New("jobs: collection queue unavailable")
 )
 
@@ -49,6 +54,9 @@ func registerJobsWrite(r *httpx.Router, d Deps) {
 	r.Handle("POST /api/jobs/{job_id}/cancel", http.HandlerFunc(h.cancel), mw...)
 	r.Handle("DELETE /api/jobs/{job_id}", http.HandlerFunc(h.remove), mw...)
 	r.Handle("POST /api/jobs/{job_id}/retry", http.HandlerFunc(h.retry), mw...)
+	r.Handle("POST /api/jobs/{job_id}/pause", http.HandlerFunc(h.pause), mw...)
+	r.Handle("POST /api/jobs/{job_id}/resume", http.HandlerFunc(h.resume), mw...)
+	r.Handle("POST /api/jobs/{job_id}/enrich-batch", http.HandlerFunc(h.enrichBatch), mw...)
 }
 
 type jobsOKBody struct {
@@ -108,6 +116,10 @@ func (h jobsWriteRoutes) run(w http.ResponseWriter, r *http.Request, what string
 		httpx.Detail(w, http.StatusNotFound, jobsWriteNotFound)
 	case errors.Is(err, errJobsNotRetryable):
 		httpx.Detail(w, http.StatusConflict, "Only failed or cancelled jobs can be retried")
+	case errors.Is(err, errJobsNotPausable):
+		httpx.Detail(w, http.StatusConflict, "Only pending or running jobs can be paused")
+	case errors.Is(err, errJobsNotResumable):
+		httpx.Detail(w, http.StatusConflict, "Only paused jobs can be resumed")
 	case errors.Is(err, errJobsQueue):
 		httpx.Detail(w, http.StatusServiceUnavailable, "Collection queue unavailable")
 	default:
@@ -237,4 +249,118 @@ func (h jobsWriteRoutes) retry(w http.ResponseWriter, r *http.Request) {
 func activeQueueID(ctx context.Context, tx pgx.Tx, fireKey string) (int64, error) {
 	id, err := gen.New(tx).ActiveJobByFireKey(ctx, fireKey)
 	return int64(id), err
+}
+
+func (h jobsWriteRoutes) pause(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("job_id")
+	h.run(w, r, "pause", func(ctx context.Context, tx pgx.Tx, ws string) (any, error) {
+		if _, err := getJob(ctx, tx, id); err != nil {
+			return nil, err
+		}
+		changed, err := collectledger.Pause(ctx, tx, id)
+		if err != nil {
+			return nil, err
+		}
+		if !changed {
+			return nil, errJobsNotPausable
+		}
+		if err := cancelQueue(ctx, tx, ws, id); err != nil {
+			return nil, err
+		}
+		return jobsOKBody{OK: true, Message: "Job " + id + " paused"}, nil
+	})
+}
+
+func (h jobsWriteRoutes) resume(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("job_id")
+	wc, _ := identity.WorkspaceFrom(r.Context())
+	h.run(w, r, "resume", func(ctx context.Context, tx pgx.Tx, ws string) (any, error) {
+		job, err := getJob(ctx, tx, id)
+		if err != nil {
+			return nil, err
+		}
+		if job.Status != "paused" {
+			return nil, errJobsNotResumable
+		}
+		changed, err := collectledger.Resume(ctx, tx, id)
+		if err != nil {
+			return nil, err
+		}
+		if !changed {
+			return nil, errJobsNotResumable
+		}
+		enqueue := func(ctx context.Context, tx pgx.Tx, ws string, payload any, fireKey string) (int64, bool, error) {
+			return queue.EnqueueOnce(ctx, tx, "collect", ws, payload, fireKey, config.CollectExecutor(h.d.getenv(), ws))
+		}
+		if jobsRetryEnqueue != nil {
+			enqueue = jobsRetryEnqueue
+		}
+		fireKey := collectledger.CollectFireKey(ws, id)
+		qid, created, err := enqueue(ctx, tx, ws, collectRetryPayload{JobID: id, Query: job.Query, WorkspaceID: ws, Slug: wc.Slug}, fireKey)
+		if err != nil {
+			h.d.logger().Error("jobs: resume enqueue failed", "err_type", errTypeName(err))
+			return nil, errJobsQueue
+		}
+		if !created {
+			if qid, err = activeQueueID(ctx, tx, fireKey); err != nil {
+				return nil, err
+			}
+		}
+		return jobsRetryBody{OK: true, QueueJobID: qid, Message: "Job " + id + " resumed"}, nil
+	})
+}
+
+type enrichBatchBody struct {
+	TopK        int     `json:"top_k"`
+	LeadIDs     []int64 `json:"lead_ids"`
+	BatchCursor string  `json:"batch_cursor"`
+	Track       string  `json:"track"`
+}
+
+func (h jobsWriteRoutes) enrichBatch(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("job_id")
+	var req enrichBatchBody
+	if r.Body != nil {
+		defer r.Body.Close()
+		_ = json.NewDecoder(io.LimitReader(r.Body, 32<<10)).Decode(&req)
+	}
+	wc, _ := identity.WorkspaceFrom(r.Context())
+	var track string
+	var jobQuery string
+	err := tenancy.InWorkspace(r.Context(), h.d.Pool, wc.WorkspaceID, func(tx pgx.Tx) error {
+		job, err := getJob(r.Context(), tx, id)
+		if err != nil {
+			return err
+		}
+		jobQuery = job.Query
+		track = strings.TrimSpace(req.Track)
+		if track == "" {
+			track = postintel.TrackFromIntentDetails(job.IntentDetails)
+		}
+		return nil
+	})
+	if errors.Is(err, collectledger.ErrNotFound) {
+		httpx.Detail(w, http.StatusNotFound, jobsWriteNotFound)
+		return
+	}
+	if err != nil {
+		h.d.logger().Error("jobs: enrich-batch failed", "err_type", errTypeName(err))
+		httpx.Detail(w, http.StatusInternalServerError, "Internal Server Error")
+		return
+	}
+	track = postintel.NormalizeTrack(track)
+	qid, err := postintel.EnqueueEnrichBatch(r.Context(), h.d.Pool, wc.WorkspaceID, id, track, req.TopK, req.LeadIDs, req.BatchCursor)
+	if err != nil {
+		h.d.logger().Error("jobs: enrich-batch enqueue failed", "err_type", errTypeName(err))
+		httpx.Detail(w, http.StatusServiceUnavailable, "Collection queue unavailable")
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"queue_job_id": qid,
+		"job_id":       id,
+		"track":        track,
+		"query":        jobQuery,
+		"message":      "Enrichment batch queued",
+	})
 }

@@ -1,5 +1,5 @@
 import {
-  Activity, Archive, BarChart3, BellRing, Bot, Building2, Database, LayoutTemplate, ListFilter,
+  Activity, Archive, BarChart3, BellRing, Bot, Building2, Database, Layers, LayoutTemplate, ListFilter,
   House, Megaphone, MessageSquare, Radar, Search, Send, Settings, Table2, Users, Zap,
   type LucideIcon,
 } from "lucide-react"
@@ -23,7 +23,8 @@ export const NAVIGATION_AREAS: NavigationArea[] = [
     { to: "/chat", key: "h", icon: MessageSquare, label: "Assistant" },
   ] },
   { id: "find", label: "Find", icon: Search, placement: "main", pages: [
-    { to: "/search", key: "f", icon: Search, label: "Search" },
+    { to: "/search", key: "f", icon: Search, label: "Discover" },
+    { to: "/collect", key: "c", icon: Layers, label: "Collect" },
     { to: "/sources", key: "r", icon: Database, label: "Data sources" },
     { to: "/signals", key: "i", icon: Activity, label: "Signals" },
     { to: "/watches", key: "v", icon: Radar, label: "Watches" },

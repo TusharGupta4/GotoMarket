@@ -20,6 +20,7 @@ import (
 
 	"golang.org/x/net/html/charset"
 
+	"github.com/debpalash/OpenGTM/apps/backend-go/internal/buysignals"
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/egress"
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/providers"
 )
@@ -55,10 +56,9 @@ var (
 	agTagRE    = regexp.MustCompile(`<[^>]+>`)
 )
 
-// FingerprintHTML is _fingerprint_html: volatile markup stripped, whitespace
-// collapsed, lowercased, the first 500,000 characters hashed (SHA-256 hex).
-// The hash is persisted, never the page body.
-func FingerprintHTML(text string) string {
+// VisibleTextFromHTML strips scripts/styles/tags and collapses whitespace the
+// same way FingerprintHTML does (without hashing).
+func VisibleTextFromHTML(text string) string {
 	v := agScriptRE.ReplaceAllString(text, " ")
 	v = agStyleRE.ReplaceAllString(v, " ")
 	v = agTagRE.ReplaceAllString(v, " ")
@@ -66,7 +66,14 @@ func FingerprintHTML(text string) string {
 	if utf8.RuneCountInString(v) > fingerprintMaxRunes {
 		v = string([]rune(v)[:fingerprintMaxRunes])
 	}
-	sum := sha256.Sum256([]byte(v))
+	return v
+}
+
+// FingerprintHTML is _fingerprint_html: volatile markup stripped, whitespace
+// collapsed, lowercased, the first 500,000 characters hashed (SHA-256 hex).
+// The hash is persisted, never the page body.
+func FingerprintHTML(text string) string {
+	sum := sha256.Sum256([]byte(VisibleTextFromHTML(text)))
 	return hex.EncodeToString(sum[:])
 }
 
@@ -82,8 +89,10 @@ type agObservation struct {
 	Cursor      map[string]any
 	ResolvedCIK string
 	// pricing_page_change
-	Fingerprint string
-	URL         string
+	Fingerprint       string
+	IntentFingerprint string
+	VisibleText       string
+	URL               string
 }
 
 type agItem struct{ ID, Title, URL string }
@@ -194,7 +203,16 @@ func FetchPricing(ctx context.Context, d PyDeps, rawURL string) agObservation {
 	if err != nil {
 		return agFail(pricingTransportClass(err))
 	}
-	return agObservation{OK: true, URL: normalizedURL(current), Fingerprint: FingerprintHTML(decodePricingBody(body, ct))}
+	html := decodePricingBody(body, ct)
+	visible := VisibleTextFromHTML(html)
+	sum := sha256.Sum256([]byte(visible))
+	return agObservation{
+		OK:                true,
+		URL:               normalizedURL(current),
+		Fingerprint:       hex.EncodeToString(sum[:]),
+		IntentFingerprint: buysignals.IntentFingerprint(visible),
+		VisibleText:       visible,
+	}
 }
 
 func pricingTransportClass(err error) string {
@@ -481,12 +499,28 @@ func fetchAccountGroupWith(ctx context.Context, w PyWatch, backfill bool, occurr
 				}
 			case "pricing_page_change":
 				fp := obs.Fingerprint
+				intentFP := obs.IntentFingerprint
 				previous, _ := accountCursor["pricing_fingerprint"].(string)
+				prevIntent, _ := accountCursor["pricing_intent_fp"].(string)
 				if fp != "" {
 					accountCursor["pricing_fingerprint"] = fp
 					accountCursor["pricing_url"] = obs.URL
 				}
+				if intentFP != "" {
+					accountCursor["pricing_intent_fp"] = intentFP
+				}
 				if previous != "" && fp != "" && previous != fp && !suppress {
+					// Phase 3: emit only when commercial/pricing intent tokens change.
+					// Synthetic/mocked fingerprints without intent tokens are treated as
+					// intent changes so watch observability still works; live fetches that
+					// only alter chrome keep the same IntentFingerprint and are skipped.
+					intentOK := true
+					if intentFP != "" || prevIntent != "" {
+						intentOK = intentFP != "" && intentFP != prevIntent
+					}
+					if !intentOK {
+						break
+					}
 					src := obs.URL
 					if src == "" {
 						src = agStr(account, "website")

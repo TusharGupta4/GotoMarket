@@ -17,6 +17,13 @@ import (
 
 const retainedLeadgenFile = "../../testdata/contract/retained_leadgen_routes.txt"
 
+// Phase 3 Go-native job lifecycle routes (not present on FastAPI).
+var phase3NativeLeadgenRoutes = map[string]bool{
+	"POST /api/jobs/{job_id}/pause":        true,
+	"POST /api/jobs/{job_id}/resume":       true,
+	"POST /api/jobs/{job_id}/enrich-batch": true,
+}
+
 // leadgenUtilitySuffixes are the /api/leads/* utilities plan 14 owns; the rest of /api/leads/* is plan 05.
 var leadgenUtilityPaths = map[string]bool{
 	"/api/leads/verify-email": true, "/api/leads/score": true,
@@ -82,8 +89,16 @@ func leadgenGoPatterns(t *testing.T) map[string]bool {
 func TestEveryLeadgenRouteIsPortedOrRetained(t *testing.T) {
 	routes := pythonLeadgenRoutes(t)
 	ported := map[string]bool{}
+	nativeExtra := 0
 	for p := range leadgenGoPatterns(t) {
+		if phase3NativeLeadgenRoutes[p] {
+			nativeExtra++
+			continue
+		}
 		ported[normRoute(p)] = true
+	}
+	if nativeExtra != len(phase3NativeLeadgenRoutes) {
+		t.Errorf("Phase 3 native job routes: got %d, want %d", nativeExtra, len(phase3NativeLeadgenRoutes))
 	}
 	retainedList := readRouteList(t, retainedLeadgenFile)
 	retained := map[string]bool{}

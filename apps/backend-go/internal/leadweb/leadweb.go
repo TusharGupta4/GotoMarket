@@ -14,47 +14,77 @@ import (
 	"context"
 	"net/http"
 
+	"github.com/redis/go-redis/v9"
+
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/browserclient"
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/config"
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/egress"
 )
+
+// DomainLimiter is the rate-limit surface used by Fetcher (memory or Redis).
+type DomainLimiter interface {
+	Acquire(ctx context.Context, domain string) error
+	ReportFailure(domain string)
+	ReportSuccess(domain string)
+	IsBlocked(domain string) bool
+	Stats() LimiterStats
+}
 
 // Web bundles the process-wide pieces.
 type Web struct {
 	Search   *Searcher
 	Fetch    *Fetcher
 	GMaps    *GMaps
-	Limiter  *RateLimiter
+	Limiter  DomainLimiter
 	Pool     *ProxyPool
 	Proxies  *ProxyManager
 	Spicrawl *Spicrawl
 	browser  *browserclient.Client
 }
 
+// Options optionally injects a shared Redis client for Cache/RateLimiter.
+type Options struct {
+	Redis *redis.Client
+}
+
 // New wires leadweb from settings. bc is the browser-service client; appEnv
 // and allowHosts are the egress bench/test allow-list (config.AppEnv,
 // EGRESS_ALLOW_HOSTS) for public-host clients and the URL pre-check.
 func New(cfg config.LeadwebSettings, bc *browserclient.Client, appEnv string, allowHosts []string) *Web {
-	return newWeb(cfg, bc, bc, egress.NewClientForEnv(appEnv, allowHosts), appEnv, allowHosts)
+	return NewWithOptions(cfg, bc, appEnv, allowHosts, Options{})
+}
+
+// NewWithOptions is New plus optional Redis-backed search cache and rate limiter.
+func NewWithOptions(cfg config.LeadwebSettings, bc *browserclient.Client, appEnv string, allowHosts []string, opt Options) *Web {
+	return newWeb(cfg, bc, bc, egress.NewClientForEnv(appEnv, allowHosts), appEnv, allowHosts, opt)
 }
 
 func newWeb(cfg config.LeadwebSettings, b Browser, bc *browserclient.Client, public *http.Client,
-	appEnv string, allowHosts []string) *Web {
+	appEnv string, allowHosts []string, opt Options) *Web {
 	backoff := NewBackoff(cfg.BackoffEnabled, cfg.BackoffBase, cfg.BackoffCap)
-	limiter := NewRateLimiter()
+	var limiter DomainLimiter = NewRateLimiter()
+	if opt.Redis != nil {
+		limiter = NewRedisRateLimiter(opt.Redis)
+	}
+	var cache ResultCache = NewCache(cfg.CacheTTL, cfg.CacheEmptyTTL, cfg.CacheMaxEntries)
+	if opt.Redis != nil {
+		cache = NewRedisResultCache(opt.Redis, cfg.CacheTTL, cfg.CacheEmptyTTL, cfg.CacheMaxEntries)
+	}
 	pool := NewProxyPool(cfg.ProxyList.Reveal())
 	mgr := NewProxyManager(cfg.ProxyManagerURL.Reveal(), nil)
 	s := &Searcher{
 		cfg:     cfg,
 		browser: b,
-		cache:   NewCache(cfg.CacheTTL, cfg.CacheEmptyTTL, cfg.CacheMaxEntries),
+		cache:   cache,
 		backoff: backoff,
 		keyed:   NewKeyedEngines(cfg, public, backoff),
 		proxies: mgr,
 		searx:   NewSearx(cfg, nil),
 	}
+	fetcher := NewFetcher(b, limiter, pool, appEnv, allowHosts)
+	fetcher.SetRawHTTP(public)
 	return &Web{
-		Search: s, Fetch: NewFetcher(b, limiter, pool, appEnv, allowHosts), GMaps: NewGMaps(cfg.GMapsScraperURL, nil),
+		Search: s, Fetch: fetcher, GMaps: NewGMaps(cfg.GMapsScraperURL, nil),
 		Limiter: limiter, Pool: pool, Proxies: mgr, browser: bc, Spicrawl: NewSpicrawl(cfg, public),
 	}
 }

@@ -7,6 +7,9 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/debpalash/OpenGTM/apps/backend-go/internal/leadweb"
+	"github.com/debpalash/OpenGTM/apps/backend-go/internal/searchprofile"
 )
 
 // Lead is the accessor Score reads. Get returns the field's decoded value (nil, string, bool,
@@ -40,6 +43,9 @@ func Score(l Lead, reliability *float64) int {
 // ScoreE is score_lead, returning *PyError where Python would raise.
 func ScoreE(l Lead, reliability *float64) (int, error) {
 	get := func(k string) any { v, _ := l.Get(k); return v }
+	if sp := resolveScoringProfile(l, get); sp != nil && !sp.IsLegacyDefault {
+		return scoreWithProfile(l, get, sp, reliability)
+	}
 	score := 0
 
 	if hasValue(get("website")) {
@@ -493,3 +499,525 @@ func (p *jparser) str() (string, int, bool) {
 }
 
 func decodeRune(s string) (rune, int) { return utf8.DecodeRuneInString(s) }
+
+func resolveScoringProfile(l Lead, get func(string) any) *searchprofile.SearchProfile {
+	if raw := get("search_profile"); raw != nil {
+		switch x := raw.(type) {
+		case *searchprofile.SearchProfile:
+			return x
+		case string:
+			if sp, err := searchprofile.DecodeJSON([]byte(x)); err == nil && sp != nil {
+				return sp
+			}
+		case map[string]any:
+			if b, err := json.Marshal(x); err == nil {
+				if sp, err := searchprofile.DecodeJSON(b); err == nil && sp != nil {
+					return sp
+				}
+			}
+		}
+	}
+	prov := parseScoreProvenance(get("field_provenance"))
+	if pid, _ := prov["profile_id"].(string); pid != "" {
+		if pre := searchprofile.PresetByID(pid); pre != nil {
+			if tt, _ := prov["target_type"].(string); tt != "" {
+				switch tt {
+				case searchprofile.TargetRoleInvestor:
+					return searchprofile.PresetStartupInvestors()
+				case searchprofile.TargetRolePartner:
+					return searchprofile.PresetChannelPartners()
+				}
+			}
+			return pre
+		}
+	}
+	if tt, _ := prov["target_type"].(string); tt != "" {
+		switch tt {
+		case searchprofile.TargetRoleInvestor:
+			return searchprofile.PresetStartupInvestors()
+		case searchprofile.TargetRolePartner:
+			return searchprofile.PresetChannelPartners()
+		case searchprofile.TargetRoleCustomer:
+			if pid, _ := prov["profile_id"].(string); pid == searchprofile.PresetIDEduICloudEMS {
+				return searchprofile.PresetEducationICloudEMS()
+			}
+			p := searchprofile.PresetB2BSaaSCustomers()
+			if spec, _ := get("specialization").(string); isEduSpecFallback(spec) {
+				return searchprofile.PresetEducationICloudEMS()
+			}
+			return p
+		}
+	}
+	if spec, _ := get("specialization").(string); isEduSpecFallback(spec) {
+		return searchprofile.PresetEducationICloudEMS()
+	}
+	return nil
+}
+
+func isEduSpecFallback(spec string) bool {
+	s := strings.ToLower(spec)
+	if s == "" || strings.Contains(s, "investor") || strings.Contains(s, "vc ") || strings.Contains(s, "venture") {
+		return false
+	}
+	for _, term := range []string{
+		"university", "universities", "college", "colleges", "higher education",
+		"engineering college", "management institute", "institute of technology",
+		"business school", "polytechnic", "campus", "deemed university", "icloudems",
+	} {
+		if strings.Contains(s, term) {
+			return true
+		}
+	}
+	return false
+}
+
+func scoreWithProfile(l Lead, get func(string) any, p *searchprofile.SearchProfile, reliability *float64) (int, error) {
+	company, _ := get("company").(string)
+	website, _ := get("website").(string)
+	desc, _ := get("description").(string)
+
+	if ok, _ := searchprofile.ValidateEntity(company, website, desc, p); !ok {
+		return 0, nil
+	}
+	if ok, _ := searchprofile.ValidateEntityCandidate(company, website, desc, p); !ok {
+		return 0, nil
+	}
+	prov := parseScoreProvenance(get("field_provenance"))
+	if provBool(prov, "website_mismatch") {
+		return 0, nil
+	}
+
+	emailStr, err := strOrTypeErr(get("email"))
+	if err != nil {
+		return 0, err
+	}
+	hasEmail := strings.Contains(emailStr, "@")
+	hasPhone := hasValue(get("phone"))
+	hasLinkedin := hasValue(get("linkedin_url"))
+
+	emailConf, _ := get("email_confidence").(string)
+	emailProv, _ := get("email_provider").(string)
+	phoneProv, _ := get("phone_provider").(string)
+
+	emailVerified := hasEmail && (provBool(prov, "email_verified_on_site") ||
+		emailConf == "website_verified" || emailConf == "smtp_verified" ||
+		emailConf == "verified" || emailProv == "official_website")
+	phoneVerified := hasPhone && (provBool(prov, "phone_verified_on_site") || phoneProv == "official_website")
+
+	emailBad := false
+	if hasEmail && !searchprofile.CleanEmailForProfile(emailStr, website, emailVerified, p) {
+		emailBad = true
+		emailVerified = false
+	}
+
+	rawLowPrompt := strings.ToLower(p.RawPrompt)
+	hasGovHint := strings.Contains(rawLowPrompt, "government") || strings.Contains(rawLowPrompt, "public sector")
+	_, hasWebVerKey := prov["website_verified"]
+	hasValidWeb := hasValue(website) &&
+		!leadweb.IsPlatformOrDirectoryDomain(website) &&
+		!leadweb.MatchesDomainList(website, p.ExclusionRules.ExcludedDomains) &&
+		!(p.EffectiveEntityMode() != searchprofile.EntityEducationalInstitution && !hasGovHint && leadweb.IsGovOrAcademicDomain(website))
+	websiteVerified := provBool(prov, "website_verified") ||
+		(!hasWebVerKey && hasValidWeb && (emailVerified || phoneVerified))
+
+	pw := func(key string, def int) int {
+		if v, ok := p.Scoring.Weights[key]; ok {
+			return v
+		}
+		if v, ok := weights[key]; ok {
+			return v
+		}
+		return def
+	}
+
+	score := 0
+	if hasValidWeb {
+		score += pw("has_website", 10)
+		if websiteVerified {
+			score += pw("verified_official_bonus", 8)
+		}
+		if p.ICPCriteria.RequireAcademicDomain && leadweb.IsAcademicDomain(website) && websiteVerified {
+			score += 10
+		}
+	}
+
+	if hasEmail && !emailBad {
+		if emailVerified {
+			bonus := p.Scoring.VerifiedEmailBonus
+			if bonus == 0 {
+				bonus = 5
+			}
+			score += pw("has_email", 10) + bonus
+		} else {
+			score += 3 // unverified/directory email earns small partial credit only
+		}
+	}
+	if hasPhone {
+		if phoneVerified {
+			score += pw("has_phone", 10)
+		} else {
+			score += 4
+		}
+	}
+	if hasLinkedin {
+		score += pw("has_linkedin", 5)
+	}
+
+	evidenceText := buildEvidenceText(get, prov)
+	rawPromptLow := strings.ToLower(strings.TrimSpace(p.RawPrompt))
+
+	relevancePts, relevanceHits := 0, 0
+	switch searchprofile.EffectiveTargetRole(p) {
+	case searchprofile.TargetRoleInvestor:
+		relevancePts, relevanceHits = scoreInvestorEvidenceWithHits(get, p, evidenceText, prov)
+	case searchprofile.TargetRolePartner:
+		relevancePts, relevanceHits = scoreCustomerOrPartnerEvidenceWithHits(get, p, evidenceText, prov, rawPromptLow, pw)
+	default:
+		relevancePts, relevanceHits = scoreCustomerOrPartnerEvidenceWithHits(get, p, evidenceText, prov, rawPromptLow, pw)
+	}
+	score += relevancePts
+
+	if city, ok := get("city").(string); ok && city != "" {
+		score += scoreGeography(city, p, pw("tier1_city", 10))
+	}
+
+	// Decision maker match against configured profile titles.
+	dmPts := scoreDecisionMakerEvidence(get, p, pw("decision_maker_found", 15))
+	score += dmPts
+
+	verifiedContacts := 0
+	if emailVerified {
+		verifiedContacts++
+	}
+	if phoneVerified {
+		verifiedContacts++
+	}
+	if hasLinkedin {
+		verifiedContacts++
+	}
+	if pyTruthy(get("twitter_url")) {
+		verifiedContacts++
+	}
+	if verifiedContacts >= 3 {
+		score += pw("multiple_contacts", 5)
+	}
+
+	if pyTruthy(get("founded_year")) {
+		score += 3
+	}
+	if pyTruthy(get("revenue_range")) {
+		score += 3
+	}
+
+	if p.Scoring.MissingRequiredFieldPenalty > 0 && len(p.RequiredFields) > 0 {
+		for _, rf := range p.RequiredFields {
+			if !leadHasRequiredField(rf, hasValidWeb, hasEmail && !emailBad, hasPhone, dmPts > 0) {
+				score -= p.Scoring.MissingRequiredFieldPenalty
+			}
+		}
+	}
+
+	hasTopicConstraints := len(p.ICPCriteria.Keywords) > 0 || len(p.TargetIndustries) > 0 || searchprofile.EffectiveTargetRole(p) == searchprofile.TargetRoleInvestor
+	verifyReason, _ := prov["website_verify_reason"].(string)
+	siteFailedCheck := hasWebVerKey && !websiteVerified && (verifyReason == "website_unfetched" || verifyReason == "website_unreachable_or_parked" || verifyReason == "website_directory_or_article_page")
+	isDirOnly := provBool(prov, "directory_only") || (!websiteVerified && !emailVerified && !phoneVerified)
+	unqualifiedUnverified := siteFailedCheck || ((hasWebVerKey || !hasValidWeb) && hasTopicConstraints && relevanceHits == 0) || (!hasValidWeb && (!hasEmail || emailBad) && !hasPhone && !hasLinkedin)
+	if isDirOnly {
+		capScore := p.UnverifiedScoreCap()
+		// Off-target, unreachable, or unverified entries lacking real evidence or valid contacts stay unqualified (< 30).
+		if unqualifiedUnverified && capScore > 24 {
+			capScore = 24
+		}
+		if score > capScore {
+			score = capScore
+		}
+	} else if websiteVerified && !emailVerified && score > 68 {
+		score = 68
+	}
+
+	if score < 0 {
+		score = 0
+	}
+	if score > 100 {
+		score = 100
+	}
+	out := ApplyReliability(score, reliability)
+	if isDirOnly {
+		capScore := p.UnverifiedScoreCap()
+		if unqualifiedUnverified && capScore > 24 {
+			capScore = 24
+		}
+		if out > capScore {
+			out = capScore
+		}
+	}
+	return out, nil
+}
+
+func scoreInvestorEvidence(get func(string) any, p *searchprofile.SearchProfile, evidenceText string, prov map[string]any) int {
+	pts, _ := scoreInvestorEvidenceWithHits(get, p, evidenceText, prov)
+	return pts
+}
+
+func scoreInvestorEvidenceWithHits(get func(string) any, p *searchprofile.SearchProfile, evidenceText string, prov map[string]any) (int, int) {
+	pts := 0
+	thesisHits := 0
+	// Weak generic keywords must not inflate Investor Fit (hygiene only — hard criteria unchanged).
+	for _, kw := range searchprofile.FilterWeakICPKeywords(p.ICPCriteria.Keywords) {
+		k := strings.ToLower(strings.TrimSpace(kw))
+		if len(k) >= 2 && leadweb.ContainsTokenBoundary(evidenceText, k) {
+			thesisHits++
+		}
+	}
+	for _, ind := range p.TargetIndustries {
+		for _, w := range strings.Fields(strings.ToLower(ind)) {
+			if len(w) < 3 || w == "investors" || w == "venture" || w == "capital" {
+				continue
+			}
+			if searchprofile.IsWeakICPKeyword(w) {
+				continue
+			}
+			if leadweb.ContainsTokenBoundary(evidenceText, w) {
+				thesisHits++
+			}
+		}
+	}
+	// matched_criteria: ignore website_verified chrome and weak keyword echoes.
+	if mc, ok := prov["matched_criteria"].([]any); ok {
+		for _, raw := range mc {
+			tag, _ := raw.(string)
+			tag = strings.ToLower(strings.TrimSpace(tag))
+			if tag == "" || tag == "website_verified" || tag == "website_verified_investor" {
+				continue
+			}
+			if strings.HasPrefix(tag, "keyword:") {
+				kw := strings.TrimPrefix(tag, "keyword:")
+				if searchprofile.IsWeakICPKeyword(kw) {
+					continue
+				}
+			}
+			thesisHits++
+		}
+	}
+	switch {
+	case thesisHits >= 3:
+		pts += 20
+	case thesisHits == 2:
+		pts += 15
+	case thesisHits == 1:
+		pts += 8
+	}
+
+	fundingStage, _ := get("funding_stage").(string)
+	stageHay := strings.ToLower(fundingStage + " " + evidenceText)
+	stageMatched := false
+	for _, st := range p.InvestmentStage {
+		if s := strings.ToLower(strings.TrimSpace(st)); s != "" && leadweb.ContainsTokenBoundary(stageHay, s) {
+			stageMatched = true
+			break
+		}
+	}
+	if stageMatched {
+		pts += 15
+		thesisHits++
+	} else if len(p.InvestmentStage) == 0 && (strings.Contains(stageHay, "seed") || strings.Contains(stageHay, "series")) {
+		pts += 10
+	}
+	return pts, thesisHits
+}
+
+func scoreCustomerOrPartnerEvidence(get func(string) any, p *searchprofile.SearchProfile, evidenceText string, prov map[string]any, rawPromptLow string, pw func(string, int) int) int {
+	pts, _ := scoreCustomerOrPartnerEvidenceWithHits(get, p, evidenceText, prov, rawPromptLow, pw)
+	return pts
+}
+
+func scoreCustomerOrPartnerEvidenceWithHits(get func(string) any, p *searchprofile.SearchProfile, evidenceText string, prov map[string]any, rawPromptLow string, pw func(string, int) int) (int, int) {
+	pts := 0
+	if p.TargetRoleLabel() == searchprofile.TargetRoleCustomer {
+		switch NormalizeBand(get("company_size")) {
+		case "51-200", "201-500", "500+":
+			pts += pw("company_size_large", 15)
+		}
+	}
+	if pyTruthy(get("hiring_signals")) {
+		pts += 5
+	}
+	// Do NOT award specialization credit if Specialization is simply an echo of the user's raw search prompt.
+	specStr, _ := get("specialization").(string)
+	specLow := strings.ToLower(strings.TrimSpace(specStr))
+	isPromptEcho := rawPromptLow != "" && (specLow == rawPromptLow || (len(specLow) > 40 && strings.Contains(rawPromptLow, specLow)))
+
+	hits := 0
+	realEvidenceHits := 0
+	for _, kw := range searchprofile.FilterWeakICPKeywords(p.ICPCriteria.Keywords) {
+		k := strings.ToLower(strings.TrimSpace(kw))
+		if len(k) >= 2 && leadweb.ContainsTokenBoundary(evidenceText, k) {
+			hits++
+			realEvidenceHits++
+		}
+	}
+	if !isPromptEcho && specLow != "" {
+		// Do not count profile-stamped labels ("Customer · ...") as independent company relevance.
+		isStampedPrefix := strings.HasPrefix(specLow, "customer ·") || strings.HasPrefix(specLow, "investor ·") || strings.HasPrefix(specLow, "partner ·")
+		if !isStampedPrefix {
+			for _, ind := range p.TargetIndustries {
+				il := strings.ToLower(ind)
+				if searchprofile.IsWeakICPKeyword(il) {
+					continue
+				}
+				if strings.Contains(specLow, il) || strings.Contains(il, specLow) {
+					hits += 2
+					realEvidenceHits += 2
+					break
+				}
+			}
+		}
+	}
+	// matched_criteria may include auto tags like "website_verified" and keyword:* echoes.
+	// Count only substantive non-generic keyword/stage/city evidence — never double-count
+	// website_verified as ICP relevance.
+	if mc, ok := prov["matched_criteria"].([]any); ok {
+		for _, raw := range mc {
+			tag, _ := raw.(string)
+			tag = strings.ToLower(strings.TrimSpace(tag))
+			if tag == "" || tag == "website_verified" || tag == "website_verified_investor" {
+				continue
+			}
+			if strings.HasPrefix(tag, "keyword:") {
+				kw := strings.TrimPrefix(tag, "keyword:")
+				if searchprofile.IsWeakICPKeyword(kw) {
+					continue
+				}
+			}
+			hits++
+			realEvidenceHits++
+		}
+	}
+	specWeight := pw("specialization_match", 20)
+	switch {
+	case hits >= 3:
+		pts += specWeight
+	case hits == 2:
+		pts += (specWeight * 3) / 4
+	case hits == 1:
+		pts += specWeight / 2
+	}
+	return pts, realEvidenceHits
+}
+
+func scoreGeography(city string, p *searchprofile.SearchProfile, cityWeight int) int {
+	cl := strings.ToLower(strings.TrimSpace(city))
+	if cl == "" {
+		return 0
+	}
+	for _, tc := range p.Geography.Cities {
+		if strings.EqualFold(strings.TrimSpace(tc), cl) {
+			return cityWeight
+		}
+	}
+	if containsStr(icp.Tier1Cities, city) {
+		return cityWeight
+	}
+	if containsStr(icp.TargetCities, city) {
+		return cityWeight / 2
+	}
+	return 0
+}
+
+func scoreDecisionMakerEvidence(get func(string) any, p *searchprofile.SearchProfile, dmWeight int) int {
+	if !hasValue(get("contact_person")) {
+		return 0
+	}
+	pts := dmWeight
+	title, _ := get("contact_title").(string)
+	if title != "" && len(p.DecisionMakerTitles) > 0 {
+		tl := strings.ToLower(title)
+		matched := false
+		for _, want := range p.DecisionMakerTitles {
+			if strings.Contains(tl, strings.ToLower(want)) {
+				matched = true
+				break
+			}
+		}
+		if matched {
+			pts += 3
+		}
+	}
+	if dm, ok := get("decision_makers").(string); ok && dm != "" {
+		if n, ok := jsonLen(dm); ok && n >= 2 {
+			pts += 5
+		}
+	}
+	return pts
+}
+
+func buildEvidenceText(get func(string) any, prov map[string]any) string {
+	var parts []string
+	// Exclude profile-stamped industry_tags from independent keyword evidence; rely on observed fields.
+	for _, k := range []string{"company", "description", "technologies", "hiring_signals", "funding_stage", "investors"} {
+		if s, ok := get(k).(string); ok && s != "" {
+			parts = append(parts, s)
+		}
+	}
+	if mc, ok := prov["matched_criteria"].([]any); ok {
+		for _, x := range mc {
+			if s, ok := x.(string); ok {
+				parts = append(parts, s)
+			}
+		}
+	}
+	return strings.ToLower(strings.Join(parts, " "))
+}
+
+func strOrTypeErr(v any) (string, error) {
+	if !hasValue(v) {
+		return "", nil
+	}
+	switch x := v.(type) {
+	case string:
+		return x, nil
+	case []any, map[string]any:
+		ok, err := emailPresent(v)
+		if err != nil {
+			return "", err
+		}
+		if ok {
+			return "@", nil
+		}
+		return "", nil
+	}
+	return "", &PyError{"TypeError", fmt.Sprintf("argument of type '%s' is not iterable", pyTypeName(v))}
+}
+
+func leadHasRequiredField(name string, hasWeb, hasEmail, hasPhone, hasDM bool) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "website":
+		return hasWeb
+	case "email":
+		return hasEmail
+	case "phone":
+		return hasPhone
+	case "decision_maker", "decision_makers", "contact_person":
+		return hasDM
+	}
+	return true
+}
+
+func parseScoreProvenance(v any) map[string]any {
+	out := map[string]any{}
+	switch raw := v.(type) {
+	case map[string]any:
+		return raw
+	case string:
+		s := strings.TrimSpace(raw)
+		if s != "" && strings.HasPrefix(s, "{") {
+			_ = json.Unmarshal([]byte(s), &out)
+		}
+	}
+	return out
+}
+
+func provBool(m map[string]any, key string) bool {
+	v, ok := m[key].(bool)
+	return ok && v
+}

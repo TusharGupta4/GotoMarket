@@ -288,6 +288,32 @@ func TestOpenFileNoFollowAndRecheck(t *testing.T) {
 	}
 }
 
+func TestWriteFileAtomicAndTraversalDenied(t *testing.T) {
+	data, _ := tree(t)
+	f := New(data)
+	if err := f.WriteFile("workspaces/ws1/business_docs/d1/note.txt", []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p, st, err := f.Open("workspaces/ws1/business_docs/d1/note.txt")
+	if err != nil || st.Size() != 5 {
+		t.Fatalf("open after write: %v %+v", err, st)
+	}
+	b, err := os.ReadFile(p)
+	if err != nil || string(b) != "hello" {
+		t.Fatalf("content=%q err=%v", b, err)
+	}
+	if err := f.WriteFile("../outside.txt", []byte("x"), 0o644); !errors.Is(err, ErrAccessDenied) {
+		t.Fatalf("traversal write = %v", err)
+	}
+	if err := f.WriteFile("workspaces/ws1/business_docs/d1/note.txt", []byte("world"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b, _ = os.ReadFile(p)
+	if string(b) != "world" {
+		t.Fatalf("replace failed: %q", b)
+	}
+}
+
 func TestListCapTruncates(t *testing.T) {
 	data, _ := tree(t)
 	for i := 0; i < 5; i++ {

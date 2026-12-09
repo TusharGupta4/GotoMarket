@@ -280,15 +280,6 @@
       ],
       "msg": "Field required",
       "input": {}
-     },
-     {
-      "type": "missing",
-      "loc": [
-       "body",
-       "value_proposition"
-      ],
-      "msg": "Field required",
-      "input": {}
      }
     ]
    }
@@ -551,23 +542,16 @@
   },
   {
    "body": "{\"lead_ids\":[1]}",
-   "status": 422,
+   "status": 200,
    "json": {
-    "detail": [
-     {
-      "type": "missing",
-      "loc": [
-       "body",
-       "value_proposition"
-      ],
-      "msg": "Field required",
-      "input": {
-       "lead_ids": [
-        1
-       ]
-      }
-     }
-    ]
+    "parsed": {
+     "lead_ids": [
+      1
+     ],
+     "value_proposition": "",
+     "tone": "professional",
+     "extra_context": ""
+    }
    }
   },
   {

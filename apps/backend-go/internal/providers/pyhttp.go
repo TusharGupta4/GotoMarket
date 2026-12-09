@@ -33,6 +33,9 @@ type Response struct {
 	// Header is the response header (set by Do; providers that need cookies or
 	// Location read it).
 	Header http.Header
+	// Truncated is true when Req.TruncateBody was set and the upstream body
+	// exceeded the configured MaxBody limit; Body holds the bounded prefix.
+	Truncated bool
 }
 
 // Req is one outbound request. Query keeps insertion order (httpx does not
@@ -45,6 +48,11 @@ type Req struct {
 	Body   []byte
 	// MaxBody overrides the response cap for this request (0 = MaxBody).
 	MaxBody int
+	// TruncateBody returns the bounded prefix (up to MaxBody bytes) with
+	// Response.Truncated=true instead of failing when the response is larger
+	// than MaxBody. Intended for bounded HTML parsers (e.g. JSON-LD/meta)
+	// that only inspect the leading portion of a page.
+	TruncateBody bool
 }
 
 // Do sends r through c without following redirects and reads at most MaxBody
@@ -93,10 +101,15 @@ func Do(ctx context.Context, c *http.Client, r Req, secrets ...string) (Response
 	if err != nil {
 		return Response{}, &Failure{msg: Scrub(unwrapURL(err).Error(), secrets...), timeout: isTimeout(err)}
 	}
+	truncated := false
 	if len(b) > limit {
-		return Response{}, &Failure{msg: fmt.Sprintf("response body exceeds %d bytes", limit)}
+		if !r.TruncateBody {
+			return Response{}, &Failure{msg: fmt.Sprintf("response body exceeds %d bytes", limit)}
+		}
+		b = b[:limit]
+		truncated = true
 	}
-	return Response{Status: resp.StatusCode, Body: b, Header: resp.Header}, nil
+	return Response{Status: resp.StatusCode, Body: b, Header: resp.Header, Truncated: truncated}, nil
 }
 
 // Failure is a scrubbed transport-level failure.

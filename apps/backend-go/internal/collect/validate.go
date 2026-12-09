@@ -1,8 +1,12 @@
 package collect
 
 import (
+	"encoding/json"
 	"strings"
 	"unicode"
+
+	"github.com/debpalash/OpenGTM/apps/backend-go/internal/leadweb"
+	"github.com/debpalash/OpenGTM/apps/backend-go/internal/searchprofile"
 )
 
 // The lead quality gate (lead_validator.py).
@@ -43,7 +47,11 @@ var publisherNames = func() map[string]bool {
 		"zoominfo", "hunter", "snov", "rocketreach", "clearbit", "freelistingindia", "free listing india",
 		"fundoodata", "grotal", "tradeindia", "exportersindia", "dial4trade", "urbanpro", "bark", "thumbtack", "yelp",
 		"yellowpages", "manta", "crunchbase", "owler", "tracxn", "wellfound", "angellist", "f6s", "startupindia",
-		"yourstory", "theirstack", "builtwith", "bayt", "economic times", "times of india", "the times of india"} {
+		"yourstory", "theirstack", "builtwith", "bayt", "economic times", "times of india", "the times of india",
+		"collegedekho", "findmycollege", "collegepune", "getmyuni", "targetadmission", "collegepravesh",
+		"vidyavision", "collegesearch", "aglasem", "indiastudychannel", "minglebox", "collegedisha",
+		"admission24", "sarvgyan", "eduvidya", "careermantra", "studyguideindia", "highereducationdigest",
+		"jagranjosh", "embibe"} {
 		out[strings.ReplaceAll(n, " ", "")] = true
 	}
 	return out
@@ -111,7 +119,12 @@ var publisherDomains = []string{"softwaresuggest.com", "goodfirms.co", "clutch.c
 	"rankexdigital.com", "g2.com", "capterra.com", "trustpilot.com", "bing.com", "google.com", "google.co.in",
 	"microsoft.com", "yahoo.com", "duckduckgo.com", "baidu.com", "yandex.com", "theirstack.com", "builtwith.com",
 	"bayt.com", "indiatimes.com", "timesofindia.com", "economictimes.com", "themanifest.com", "techbehemoths.com",
-	"placementindia.com", "timesjobs.com", "monster.com", "foundit.in", "apna.co"}
+	"placementindia.com", "timesjobs.com", "monster.com", "foundit.in", "apna.co",
+	"collegedunia.com", "collegedekho.com", "careers360.com", "shiksha.com", "findmycollege.com",
+	"collegepune.com", "getmyuni.com", "targetadmission.com", "collegepravesh.com", "vidyavision.com",
+	"collegesearch.in", "aglasem.com", "indiastudychannel.com", "minglebox.com", "collegedisha.com",
+	"admission24.com", "sarvgyan.com", "eduvidya.com", "careermantra.net", "studyguideindia.com",
+	"highereducationdigest.com", "jagranjosh.com", "embibe.com"}
 
 var jobTitleTerms = setOf("executive", "manager", "director", "officer", "president", "founder", "cofounder", "ceo",
 	"cto", "coo", "cfo", "cmo", "cio", "vp", "svp", "evp", "head", "lead", "recruiter", "consultant", "analyst",
@@ -305,22 +318,95 @@ func cleanWebsite(l *Lead) {
 	}
 }
 
+func effectiveLeadProfile(l *Lead) *searchprofile.SearchProfile {
+	if l == nil {
+		return nil
+	}
+	if l.SearchProfile != nil {
+		return l.SearchProfile
+	}
+	if l.Specialization != "" && IsEducationQuery(l.Specialization) {
+		return searchprofile.PresetEducationICloudEMS()
+	}
+	return nil
+}
+
+func hasGovKeyword(prompt string) bool {
+	low := strings.ToLower(prompt)
+	return strings.Contains(low, "government") || strings.Contains(low, "public sector") || strings.Contains(low, "ministry") || strings.Contains(low, "municipality")
+}
+
+func validateProfileEntityAndContacts(l *Lead, p *searchprofile.SearchProfile, strict bool) (bool, string) {
+	if clean, exCity := searchprofile.CleanEntityCandidate(l.Company, firstNonEmpty(l.Website, l.SourceURL), l.Source); clean != "" {
+		if raw := strings.TrimSpace(l.Company); raw != "" && raw != clean {
+			if prov := parseFieldProvenance(l.FieldProvenance); prov == nil || prov["raw_source_name"] == nil {
+				setLeadFieldProvenance(l, map[string]any{"raw_source_name": raw})
+			}
+		}
+		l.Company = clean
+		if l.City == "" && exCity != "" {
+			l.City = exCity
+		}
+	}
+	if publisherNames[strings.ReplaceAll(pyLower(l.Company), " ", "")] {
+		return false, "directory_or_platform_title"
+	}
+	if ok, reason := searchprofile.ValidateEntityCandidate(l.Company, l.Website, l.Description, p); !ok {
+		return false, reason
+	}
+	if l.Website != "" {
+		w := NormalizeURL(l.Website)
+		if isPublisherDomain(extractDomain(w)) || leadweb.IsPlatformOrDirectoryDomain(w) ||
+			leadweb.MatchesDomainList(w, p.ExclusionRules.ExcludedDomains) ||
+			(p.EffectiveEntityMode() != searchprofile.EntityEducationalInstitution && !hasGovKeyword(p.RawPrompt) && leadweb.IsGovOrAcademicDomain(w)) {
+			if l.SourceURL == "" {
+				l.SourceURL = l.Website
+			}
+			l.Website = ""
+		} else {
+			l.Website = w
+		}
+	}
+	if l.Email != "" {
+		dom := emailDomain(l.Email)
+		srcDom := extractDomain(l.SourceURL)
+		if isPublisherDomain(dom) || leadweb.IsPlatformOrDirectoryDomain(dom) || leadweb.IsGenericSystemEmail(l.Email) ||
+			(srcDom != "" && l.Website == "" && leadweb.SameOrganizationDomain(dom, srcDom)) ||
+			(p.EffectiveEntityMode() != searchprofile.EntityEducationalInstitution && !hasGovKeyword(p.RawPrompt) && leadweb.IsGovOrAcademicDomain(dom)) {
+			l.Email, l.EmailConfidence, l.EmailProvider = "", "", ""
+		}
+	}
+	if strict && l.Phone != "" && l.PhoneProvider == "" && l.SourceURL != "" && l.Website == "" {
+		l.PhoneProvider = "directory_unverified"
+	}
+	return true, ""
+}
+
 // ValidateLead is validate_lead: the name gate, then contact cleaning (publisher / asset /
 // unrelated-domain emails, fake / foreign / over-long phones, publisher websites; the website is
 // reduced to scheme://host), then at least one of website, email, phone or LinkedIn. It mutates l.
 func ValidateLead(l *Lead) (bool, string) {
+	p := effectiveLeadProfile(l)
+	profileActive := p != nil && !p.IsLegacyDefault
+	if profileActive {
+		if ok, reason := validateProfileEntityAndContacts(l, p, true); !ok {
+			return false, reason
+		}
+	}
 	if r := nameVerdict(l.Company); r != "" {
 		return false, r
 	}
 	if l.Email != "" {
 		dom := emailDomain(l.Email)
 		if isPublisherDomain(dom) {
-			l.Email = ""
+			l.Email, l.EmailConfidence, l.EmailProvider = "", "", ""
 		}
 		if hasAssetExt(l.Email) {
-			l.Email = ""
+			l.Email, l.EmailConfidence, l.EmailProvider = "", "", ""
 		}
-		if l.Email != "" && l.Website != "" {
+		if profileActive && l.Email != "" {
+			cleanEmailForProfile(l, p)
+		} else if l.Email != "" && l.Website != "" {
 			wd := extractDomain(l.Website)
 			if dom != "" && wd != "" && !strings.Contains(wd, dom) && !strings.Contains(dom, wd) && !knownEmailProviders[dom] {
 				l.Email, l.EmailConfidence, l.EmailProvider = "", "", ""
@@ -329,16 +415,55 @@ func ValidateLead(l *Lead) (bool, string) {
 	}
 	cleanPhone(l, true)
 	cleanWebsite(l)
+	if profileActive && l.Website != "" {
+		if leadweb.MatchesDomainList(l.Website, p.ExclusionRules.ExcludedDomains) ||
+			(p.ExclusionRules.ExcludeDirectories && leadweb.IsPlatformOrDirectoryDomain(l.Website)) {
+			l.Website = ""
+		}
+	}
 	present := func(s string) bool { return s != "" && pyStrip(s) != "" && s != "N/A" }
 	if !present(l.Website) && !present(l.Email) && !present(l.Phone) && !present(l.LinkedinURL) {
+		// Profile-active directory/listing discoveries may retain organization identity with
+		// only a source URL until an official canonical domain is verified.
+		if profileActive && present(l.SourceURL) {
+			return true, ""
+		}
 		return false, "no_contact_data"
 	}
 	return true, ""
 }
 
+// cleanEmailForProfile enforces configurable email hygiene against generic/system addresses,
+// excluded domains, consumer webmail policies, and domain ownership, while preserving
+// explicit provenance markings for unverified contacts.
+func cleanEmailForProfile(l *Lead, p *searchprofile.SearchProfile) {
+	if l == nil || l.Email == "" {
+		return
+	}
+	verified := l.EmailProvider == "official_website" || l.EmailConfidence == "website_verified" || l.EmailConfidence == "smtp_verified"
+	if !searchprofile.CleanEmailForProfile(l.Email, l.Website, verified, p) {
+		l.Email, l.EmailConfidence, l.EmailProvider = "", "", ""
+		return
+	}
+	if l.EmailConfidence == "" {
+		if l.EmailProvider == "official_website" {
+			l.EmailConfidence = "website_verified"
+		} else {
+			l.EmailConfidence = "unverified"
+		}
+	}
+}
+
 // ValidateLeadLight is validate_lead_light: the name gate and contact cleaning, without the
 // contact-data requirement, the foreign-phone rule or the email/website domain cross-check.
 func ValidateLeadLight(l *Lead) (bool, string) {
+	p := effectiveLeadProfile(l)
+	profileActive := p != nil && !p.IsLegacyDefault
+	if profileActive {
+		if ok, reason := validateProfileEntityAndContacts(l, p, false); !ok {
+			return false, reason
+		}
+	}
 	if r := nameVerdict(l.Company); r != "" {
 		return false, r
 	}
@@ -349,10 +474,43 @@ func ValidateLeadLight(l *Lead) (bool, string) {
 		if hasAssetExt(l.Email) {
 			l.Email = ""
 		}
+		if profileActive && l.Email != "" {
+			cleanEmailForProfile(l, p)
+		}
 	}
 	cleanPhone(l, false)
 	cleanWebsite(l)
 	return true, ""
+}
+
+func firstNonEmpty(xs ...string) string {
+	for _, s := range xs {
+		if t := pyStrip(s); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+func parseFieldProvenance(raw string) map[string]any {
+	m := map[string]any{}
+	if strings.TrimSpace(raw) != "" && strings.HasPrefix(strings.TrimSpace(raw), "{") {
+		_ = json.Unmarshal([]byte(raw), &m)
+	}
+	return m
+}
+
+func setLeadFieldProvenance(l *Lead, patch map[string]any) {
+	if l == nil {
+		return
+	}
+	m := parseFieldProvenance(l.FieldProvenance)
+	for k, v := range patch {
+		m[k] = v
+	}
+	if b, err := json.Marshal(m); err == nil {
+		l.FieldProvenance = string(b)
+	}
 }
 
 // Rejected is a lead and the reason the validator gave.

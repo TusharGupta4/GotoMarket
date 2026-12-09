@@ -264,10 +264,9 @@ func TestStreamCancelEndsWithoutFurtherFrames(t *testing.T) {
 	c := newTestClient(t, mapSettings{}, nil, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	ch := c.Stream(ctx, StreamRequest{Messages: []any{}, Tools: []any{}, Cursor: Cursor{Provider: ChatProvider{ID: "p", APIKey: "k", BaseURL: srv.URL}}})
-	f := <-ch
-	if f.Kind != FrameContent || f.Text != "a" {
-		t.Fatalf("first frame %+v", f)
-	}
+	// Stream buffers content until the round can be safely sanitized against
+	// orphan </think> tags; cancelling mid-stream closes cleanly without errors
+	// or leaking unsanitized partial frames.
 	<-started
 	cancel()
 	for f := range ch { // must close without an error frame

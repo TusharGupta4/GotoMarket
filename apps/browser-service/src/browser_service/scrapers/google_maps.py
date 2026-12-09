@@ -89,6 +89,110 @@ async def extract_place(page: Any) -> MapPlace:
     return MapPlace(name=name, address=address, phone=phone, website=website, rating=rating, category=category)
 
 
+_FAST_CARDS_JS = """
+(maxResults) => {
+  const feed = document.querySelector('[role="feed"]');
+  if (!feed) return [];
+  const anchors = Array.from(feed.querySelectorAll('a[href*="/maps/place/"]'));
+  const out = [];
+  const seen = new Set();
+  for (const a of anchors) {
+    if (out.length >= maxResults) break;
+    const name = (a.getAttribute('aria-label') || a.textContent || '').trim();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    const card = a.closest('[role="article"]') || a.parentElement?.parentElement || a.parentElement;
+    const text = card ? (card.innerText || '') : '';
+    const lines = text.split('\\n').map(s => s.trim()).filter(Boolean);
+    let rating = '';
+    let category = '';
+    let address = '';
+    let phone = '';
+    let website = '';
+    for (const line of lines) {
+      if (!rating && /^\\d\\.\\d/.test(line)) {
+        rating = line.slice(0, 3);
+      } else if (!phone && /(\\+?\\d[\\d\\s\\-()]{6,}\\d)/.test(line)) {
+        const m = line.match(/(\\+?\\d[\\d\\s\\-()]{6,}\\d)/);
+        if (m) phone = m[1].trim();
+      } else if (!category && line !== name && !line.includes('·') && line.length < 48 && !/^\\d/.test(line)) {
+        category = line;
+      } else if (!address && line !== name && line !== category && line.length > 6) {
+        address = line;
+      }
+    }
+    if (card) {
+      for (const ext of card.querySelectorAll('a[href^="http"]')) {
+        const href = ext.getAttribute('href') || '';
+        if (href && !href.includes('google.com/maps') && !href.includes('google.com/search')
+            && !href.includes('googleadservices.com') && !href.includes('/aclk')
+            && !href.includes('google.com/url')) {
+          website = href;
+          break;
+        }
+      }
+    }
+    out.push({ name, address, phone, website, rating, category });
+  }
+  return out;
+}
+"""
+
+# Cap slow per-card detail clicks when extract_cards_fast already has enough listings.
+# Go enrichStage resolves official .ac.in/.edu.in domains in parallel afterward.
+DEFAULT_DETAIL_CLICK_CAP = 3
+FAST_CARDS_SKIP_CLICK_THRESHOLD = 8
+
+_GOOGLE_REDIRECT_MARKERS = (
+    "google.com/url",
+    "googleadservices.com",
+    "/aclk?",
+    "google.com/maps",
+    "google.com/search",
+    "google.com/aclk",
+)
+
+
+def is_official_website_candidate(href: str) -> bool:
+    """Reject Google redirect / ad URLs; keep real external institutional websites."""
+    h = (href or "").strip().lower()
+    if not h.startswith("http://") and not h.startswith("https://"):
+        return False
+    return not any(m in h for m in _GOOGLE_REDIRECT_MARKERS)
+
+
+def sanitize_maps_website(href: str) -> str:
+    return href.strip() if is_official_website_candidate(href) else ""
+
+
+async def extract_cards_fast(page: Any, max_results: int) -> list[MapPlace]:
+    """Single-DOM-pass extraction from [role=feed] cards without clicking each listing."""
+    if not hasattr(page, "evaluate"):
+        return []
+    try:
+        rows = await page.evaluate(_FAST_CARDS_JS, max_results)
+    except Exception:  # noqa: S110
+        return []
+    out: list[MapPlace] = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("name") or "").strip()
+        if not name:
+            continue
+        out.append(
+            MapPlace(
+                name=name,
+                address=str(row.get("address") or "").strip(),
+                phone=str(row.get("phone") or "").strip(),
+                website=sanitize_maps_website(str(row.get("website") or "")),
+                rating=str(row.get("rating") or "").strip(),
+                category=str(row.get("category") or "").strip(),
+            )
+        )
+    return out
+
+
 async def scrape(deps: Deps, req: GoogleMapsRequest, deadline: Deadline) -> GoogleMapsResult:
     url = search_url(req.query, req.city)
     places: list[MapPlace] = []
@@ -100,39 +204,68 @@ async def scrape(deps: Deps, req: GoogleMapsRequest, deadline: Deadline) -> Goog
     try:
         async with pool.page(session, locale="en-US") as page:
             await _goto(page, session, url, "domcontentloaded", deadline)
-            await page.wait_for_timeout(3000)
+            await page.wait_for_timeout(1500)
             try:
                 consent = page.locator('button:has-text("Accept all")')
                 if await consent.count() > 0:
                     await consent.first.click()
-                    await page.wait_for_timeout(1000)
+                    await page.wait_for_timeout(800)
             except Exception:  # noqa: S110
                 pass
             feed = page.locator('[role="feed"]')
             if await feed.count() > 0:
-                for _ in range(5):
-                    if deadline.left() < 5:
+                for _ in range(3):
+                    if deadline.left() < 6:
                         break
                     await feed.evaluate("el => el.scrollTop = el.scrollHeight")
-                    await page.wait_for_timeout(1500)
+                    await page.wait_for_timeout(1000)
+
+            fast_cards = await extract_cards_fast(page, req.max_results)
             links = await page.locator('a[href*="/maps/place/"]').all()
-            found = len(links)
-            seen: set[str] = set()
+            found = max(len(links), len(fast_cards))
+            by_name: dict[str, MapPlace] = {c.name: c for c in fast_cards}
+
+            # When fast cards already have enough listings, skip/capslow detail clicks
+            # and let Go enrichStage resolve official institutional websites.
+            detail_budget = DEFAULT_DETAIL_CLICK_CAP
+            if len(fast_cards) >= FAST_CARDS_SKIP_CLICK_THRESHOLD:
+                detail_budget = 0
+            clicks = 0
+
+            # Enrich cards that lack website/phone via click only while budget remains.
             for link in links[: req.max_results]:
-                if deadline.left() < 4:
+                if clicks >= detail_budget:
+                    break
+                if deadline.left() < 6:
                     partial = True
                     break
                 try:
+                    label = (await link.get_attribute("aria-label", timeout=1500) or "").strip()
+                    existing = by_name.get(label)
+                    if existing and existing.website:
+                        continue
                     await link.click()
-                    await page.wait_for_timeout(2000)
+                    clicks += 1
+                    await page.wait_for_timeout(1000)
                     place = await extract_place(page)
                 except Exception:
                     errors += 1
                     continue
-                if not place.name or place.name in seen:
+                if not place.name:
                     continue
-                seen.add(place.name)
-                places.append(place)
+                place.website = sanitize_maps_website(place.website)
+                if prev := by_name.get(place.name):
+                    by_name[place.name] = MapPlace(
+                        name=place.name,
+                        address=place.address or prev.address,
+                        phone=place.phone or prev.phone,
+                        website=place.website or prev.website,
+                        rating=place.rating or prev.rating,
+                        category=place.category or prev.category,
+                    )
+                else:
+                    by_name[place.name] = place
+            places = list(by_name.values())[: req.max_results]
     except BrowserUnavailable as e:
         raise ServiceError("browser_unavailable") from e
     finally:

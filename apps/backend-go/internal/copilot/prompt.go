@@ -3,6 +3,7 @@ package copilot
 import (
 	"context"
 	_ "embed"
+	"encoding/json"
 	"strconv"
 	"strings"
 
@@ -37,7 +38,18 @@ type PromptStats struct {
 }
 
 // RenderSystemPrompt is build_system_prompt. err != nil renders "Pipeline stats unavailable".
+// Uses the legacy hardcoded ICP block (vector parity). Prefer RenderSystemPromptWithICP
+// when a workspace Business Profile is available.
 func RenderSystemPrompt(st *PromptStats, err error) string {
+	return RenderSystemPromptWithICP(st, err, "")
+}
+
+// RenderSystemPromptWithICP renders the system prompt with an optional ICP override.
+// Empty icp falls back to the legacy Yupcha constant for backward compatibility.
+func RenderSystemPromptWithICP(st *PromptStats, err error, icp string) string {
+	if strings.TrimSpace(icp) == "" {
+		icp = icpText
+	}
 	var stats string
 	if err != nil {
 		stats = "Pipeline stats unavailable"
@@ -50,15 +62,17 @@ func RenderSystemPrompt(st *PromptStats, err error) string {
 			"**By Tier:** Hot: " + tier("hot") + ", Warm: " + tier("warm") + ", Cold: " + tier("cold") +
 			", Unqualified: " + tier("unqualified")
 	}
-	return strings.NewReplacer("{{ICP}}", icpText, "{{STATS}}", stats, "{{OPENUI}}", openUISpec).Replace(promptTemplate)
+	return strings.NewReplacer("{{ICP}}", icp, "{{STATS}}", stats, "{{OPENUI}}", openUISpec).Replace(promptTemplate)
 }
 
 // SystemPrompt builds the workspace system prompt from the lead store bound to tx (the
 // /internal/copilot/system-prompt RPC). A stats failure is rendered, never returned, like Python.
+// When an approved Business Profile exists under RLS, it replaces the hardcoded ICP block.
 func SystemPrompt(ctx context.Context, tx pgx.Tx) string {
 	s, err := leadsread.Stats(ctx, tx)
+	icp := loadBusinessICPBlock(ctx, tx)
 	if err != nil {
-		return RenderSystemPrompt(nil, err)
+		return RenderSystemPromptWithICP(nil, err, icp)
 	}
 	ps := &PromptStats{Total: s.Total, ByTier: map[string]int64{}}
 	for _, c := range s.ByTier {
@@ -66,5 +80,60 @@ func SystemPrompt(ctx context.Context, tx pgx.Tx) string {
 			ps.ByTier[c.Key] = c.N
 		}
 	}
-	return RenderSystemPrompt(ps, nil)
+	return RenderSystemPromptWithICP(ps, nil, icp)
+}
+
+func loadBusinessICPBlock(ctx context.Context, tx pgx.Tx) string {
+	var data []byte
+	err := tx.QueryRow(ctx, `
+		SELECT data FROM workspace_profiles
+		WHERE kind='business' AND status='approved'
+		ORDER BY version DESC LIMIT 1`).Scan(&data)
+	if err != nil || len(data) == 0 {
+		return ""
+	}
+	var d struct {
+		CompanyName      string   `json:"company_name"`
+		Website          string   `json:"website"`
+		OneLiner         string   `json:"one_liner"`
+		ProductSummary   string   `json:"product_summary"`
+		ValueProposition string   `json:"value_proposition"`
+		Industries       []string `json:"industries"`
+		Geography        []string `json:"geography"`
+		IdealCustomer    string   `json:"ideal_customer_note"`
+		Fundraising      string   `json:"fundraising_note"`
+	}
+	if json.Unmarshal(data, &d) != nil {
+		return ""
+	}
+	vp := d.ValueProposition
+	if vp == "" {
+		vp = d.OneLiner
+	}
+	if vp == "" {
+		vp = d.ProductSummary
+	}
+	var b strings.Builder
+	if vp != "" {
+		b.WriteString("**Value Proposition:** " + vp + "\n")
+	}
+	if d.CompanyName != "" {
+		b.WriteString("**Company:** " + d.CompanyName + "\n")
+	}
+	if d.Website != "" {
+		b.WriteString("**Website:** " + d.Website + "\n")
+	}
+	if len(d.Industries) > 0 {
+		b.WriteString("**Target Industries:** " + strings.Join(d.Industries, ", ") + "\n")
+	}
+	if len(d.Geography) > 0 {
+		b.WriteString("**Geography:** " + strings.Join(d.Geography, ", ") + "\n")
+	}
+	if d.IdealCustomer != "" {
+		b.WriteString("**Ideal Customer:** " + d.IdealCustomer + "\n")
+	}
+	if d.Fundraising != "" {
+		b.WriteString("**Fundraising:** " + d.Fundraising + "\n")
+	}
+	return strings.TrimRight(b.String(), "\n")
 }

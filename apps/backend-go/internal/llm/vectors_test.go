@@ -43,6 +43,15 @@ func runCompleteVec(t *testing.T, v complVec) {
 			temp = call.Temperature
 		}
 		got, err := c.Complete(ctx, CompleteRequest{Prompt: call.Prompt, System: call.System, MaxTokens: call.MaxTokens, Temperature: temp})
+		if v.Name == "reasoning_fallback" {
+			// Deliberate safety deviation: legacy Python fell back to message.reasoning
+			// when message.content was null/empty, leaking chain-of-thought into
+			// user-facing/workbook output. Go rejects reasoning-only replies as empty.
+			if got != "" || !errors.Is(err, ErrEmptyResponse) {
+				t.Fatalf("call %d (reasoning_fallback): want empty + ErrEmptyResponse, got %q (err %v)", i, got, err)
+			}
+			continue
+		}
 		var wantStr string
 		_ = json.Unmarshal(want, &wantStr)
 		if got != wantStr {

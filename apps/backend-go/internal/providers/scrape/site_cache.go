@@ -101,16 +101,27 @@ func forField(out providers.Output, in providers.Input) providers.Output {
 	return cp
 }
 
+// siteCacheKey scopes siteMemory entries by workspace so separate tenants
+// never share cached site walks.
+func siteCacheKey(ctx context.Context, site string) string {
+	ws := providers.WorkspaceFrom(ctx)
+	if ws == "" {
+		return site
+	}
+	return ws + "|" + site
+}
+
 // remember runs compute for key unless the memory has the answer. The answer is stored only when the walk finished
 // on its own (no error, caller's context alive).
 func (s *siteMemory) remember(ctx context.Context, key string, in providers.Input,
 	compute func() (providers.Output, error)) (providers.Output, error) {
-	if out, ok := s.get(key); ok {
+	scoped := siteCacheKey(ctx, key)
+	if out, ok := s.get(scoped); ok {
 		return forField(out, in), nil
 	}
 	out, err := compute()
 	if err == nil && ctx.Err() == nil {
-		s.put(key, forField(out, in))
+		s.put(scoped, forField(out, in))
 	}
 	return out, err
 }

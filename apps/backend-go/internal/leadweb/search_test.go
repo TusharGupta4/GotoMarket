@@ -405,7 +405,7 @@ func TestKeyedEnginesMatchPython(t *testing.T) {
 		if c.Request == nil {
 			q = "q"
 		}
-		got := e.run(context.Background(), c.Engine, q, c.MaxResults)
+		got := e.run(context.Background(), c.Engine, q, c.MaxResults, 0)
 		if !reflect.DeepEqual(nzh(got), nzh(c.Results)) {
 			t.Errorf("%s n=%d results %+v want %+v", c.Engine, c.MaxResults, got, c.Results)
 		}
@@ -489,7 +489,7 @@ func TestKeyedEnginesNeverLogTheKey(t *testing.T) {
 	e := NewKeyedEngines(allKeys(), &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return nil, fmt.Errorf("dial failed")
 	})}, nil)
-	if got := e.run(context.Background(), "serpapi", "q", 3); got != nil {
+	if got := e.run(context.Background(), "serpapi", "q", 3, 0); got != nil {
 		t.Fatal(got)
 	}
 }
@@ -659,8 +659,12 @@ func TestResilientSearchMatchesPython(t *testing.T) {
 			if s.backoff.Blocked(ddgsHost) != sc.DDGSBlocked || s.backoff.Consecutive(ddgsHost) != sc.DDGSConsecutive {
 				t.Errorf("backoff blocked=%v n=%d", s.backoff.Blocked(ddgsHost), s.backoff.Consecutive(ddgsHost))
 			}
-			if s.cache.Len() != sc.CacheSize {
-				t.Errorf("cache %d want %d", s.cache.Len(), sc.CacheSize)
+			if mem, ok := s.cache.(*Cache); !ok || mem.Len() != sc.CacheSize {
+				got := -1
+				if mem, ok := s.cache.(*Cache); ok {
+					got = mem.Len()
+				}
+				t.Errorf("cache %d want %d", got, sc.CacheSize)
 			}
 			before := len(fb.searches)
 			again := search(context.Background(), "ACME  staffing", o)
@@ -926,5 +930,91 @@ func TestSystemStatsShapeMatchesPython(t *testing.T) {
 	_ = json.Unmarshal(b, &got)
 	if !reflect.DeepEqual(got, v) {
 		t.Fatalf("%s\nwant %v", b, v)
+	}
+}
+
+func TestSearcherText_SearxExplicitFallbackAndBackoff(t *testing.T) {
+	// 1. Unconfigured default Searx (explicit=false) must NOT be called during Text().
+	var hitUnconfigured int
+	srvUnconf := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitUnconfigured++
+	}))
+	defer srvUnconf.Close()
+	cfgUnconf, err := config.LeadwebFrom(func(string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgUnconf.SearxngURL = srvUnconf.URL
+	cfgUnconf.SearxPoolURL = ""
+	// Note: cfgUnconf.SearxExplicit == false when constructed from empty env.
+	sUnconf := &Searcher{
+		cfg:     cfgUnconf,
+		browser: &fakeBrowser{script: []browserclient.SearchOut{{Error: "no_results"}}},
+		searx:   NewSearx(cfgUnconf, nil),
+		backoff: NewBackoff(true, time.Minute, time.Hour),
+	}
+	if got := sUnconf.Text(context.Background(), "universities india", SearchOptions{}); len(got) != 0 || hitUnconfigured != 0 {
+		t.Fatalf("unconfigured searx must not run in Text(): got=%d hits=%d", len(got), hitUnconfigured)
+	}
+
+	// 2. Explicitly configured SearXNG runs when ddgs returns empty, and caches result.
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		_, _ = io.WriteString(w, `{"results":[{"title":"IIT Bombay","url":"https://www.iitb.ac.in","content":"Institute"}]}`)
+	}))
+	defer srv.Close()
+	cfgExp, err := config.LeadwebFrom(func(k string) string {
+		if k == "SEARXNG_URL" {
+			return srv.URL
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfgExp.SearxExplicit {
+		t.Fatal("expected SearxExplicit=true when SEARXNG_URL is set")
+	}
+	sExp := &Searcher{
+		cfg:     cfgExp,
+		browser: &fakeBrowser{script: []browserclient.SearchOut{{Error: "no_results"}, {Error: "no_results"}}},
+		cache:   NewCache(time.Minute, time.Minute, 100),
+		searx:   NewSearx(cfgExp, srv.Client()),
+		backoff: NewBackoff(true, time.Minute, time.Hour),
+	}
+	hits := sExp.Text(context.Background(), "iit bombay", SearchOptions{Workspace: "ws1"})
+	if len(hits) != 1 || hits[0].Href != "https://www.iitb.ac.in" {
+		t.Fatalf("expected Searx fallback hit in Text(), got %+v", hits)
+	}
+	// Second identical call should hit cache without calling SearXNG again.
+	_ = sExp.Text(context.Background(), "iit bombay", SearchOptions{Workspace: "ws1"})
+	if calls != 1 {
+		t.Fatalf("expected cached hit on 2nd call, got %d Searx calls", calls)
+	}
+
+	// 3. SearXNG error triggers backoff so subsequent query skips failing SearXNG.
+	var errCalls int
+	srvErr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		errCalls++
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer srvErr.Close()
+	cfgErr, _ := config.LeadwebFrom(func(k string) string {
+		if k == "SEARXNG_URL" {
+			return srvErr.URL
+		}
+		return ""
+	})
+	sErr := &Searcher{
+		cfg:     cfgErr,
+		browser: &fakeBrowser{script: []browserclient.SearchOut{{Error: "no_results"}, {Error: "no_results"}}},
+		searx:   NewSearx(cfgErr, srvErr.Client()),
+		backoff: NewBackoff(true, time.Minute, time.Hour),
+	}
+	_ = sErr.Text(context.Background(), "q1", SearchOptions{})
+	_ = sErr.Text(context.Background(), "q2", SearchOptions{})
+	if errCalls != 1 {
+		t.Fatalf("expected Searx backoff after 502 error, got %d calls", errCalls)
 	}
 }

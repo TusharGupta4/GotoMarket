@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/redis/go-redis/v9"
+
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/browserclient"
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/config"
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/leadweb"
@@ -53,7 +55,13 @@ func workerLeadweb(cfg config.Config, get func(string) string) (sharedWeb, error
 		return w, nil
 	}
 	bc := browserclient.New(sc.BrowserURL, sc.BrowserToken.Reveal(), nil)
-	w := sharedWeb{Web: leadweb.New(lw, bc, cfg.AppEnv, cfg.EgressAllowHosts), Browser: bc}
+	opt := leadweb.Options{}
+	if u := strings.TrimSpace(cfg.RedisURL); u != "" {
+		if ro, err := redis.ParseURL(u); err == nil {
+			opt.Redis = redis.NewClient(ro)
+		}
+	}
+	w := sharedWeb{Web: leadweb.NewWithOptions(lw, bc, cfg.AppEnv, cfg.EgressAllowHosts, opt), Browser: bc}
 	sharedWebs[key] = w
 	return w, nil
 }

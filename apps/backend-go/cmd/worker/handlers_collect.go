@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
@@ -15,7 +17,19 @@ import (
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/leadweb"
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/llm"
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/queue"
+	"github.com/debpalash/OpenGTM/apps/backend-go/internal/searchprofile"
+	"github.com/debpalash/OpenGTM/apps/backend-go/internal/wsprofiles"
 )
+
+// collectLimit is the wall-clock limit per collect / bulk_enrich job: 1 hour (3600s)
+// to accommodate 20-stage deep pipeline executions.
+func collectLimit(jobType string) (time.Duration, bool) {
+	switch jobType {
+	case collect.JobTypeCollect, collect.JobTypeBulkEnrich:
+		return 3600 * time.Second, true
+	}
+	return 0, false
+}
 
 // collectOpts are the collect / bulk_enrich collaborators; a nil deps fails both job types.
 type collectOpts struct {
@@ -97,6 +111,7 @@ func liveCollectDeps(cfg config.Config, pool *pgxpool.Pool, log *slog.Logger, ge
 	knobs.RegistrySourceCap, knobs.DMBudget = cs.RegistrySourceCap, cs.DMBudget
 	knobs.EmailWaterfallBudget, knobs.DeliverabilityBudget = cs.EmailWaterfallBudget, cs.DeliverabilityBudget
 	knobs.SourceReliability, knobs.SearchTimeout = cs.SourceReliability, cs.SearchTimeout
+	knobs.ModernProfiles = cs.ModernProfiles
 	sources := collect.LiveSources{Settings: app, Pool: pool, Enforce: cs.HealthEnforce}
 	enrich := collect.LiveEnrich{Mail: mail, Caller: prov}
 	d := &collect.Deps{
@@ -104,6 +119,17 @@ func liveCollectDeps(cfg config.Config, pool *pgxpool.Pool, log *slog.Logger, ge
 		For: func(ws string) *collect.Runner {
 			return &collect.Runner{Web: collect.LiveWeb{W: web, WS: ws}, Discovery: collect.LiveDiscovery{B: bc},
 				Sources: sources, Enrich: enrich, Knobs: knobs,
+				SeedProfile: func(ctx context.Context, workspaceID, query string, existing *searchprofile.SearchProfile) *searchprofile.SearchProfile {
+					opt := wsprofiles.SeedOptions{Autonomous: strings.TrimSpace(query) == ""}
+					if existing != nil {
+						opt.ProductID = existing.ProductID
+						opt.ModuleID = existing.ModuleID
+						if strings.EqualFold(existing.DiscoveryMode, "autonomous") {
+							opt.Autonomous = true
+						}
+					}
+					return wsprofiles.SeedSearchProfileOpts(ctx, pool, workspaceID, query, existing, opt)
+				},
 				NewLLM: func() collect.LLM {
 					return llm.New(llm.Options{Settings: app, HTTP: httpc, Usage: &llm.PgUsage{Pool: pool}, WorkspaceID: ws,
 						Config: llmCfg, Registry: reg, Log: log})

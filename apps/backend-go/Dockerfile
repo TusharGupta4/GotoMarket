@@ -45,12 +45,14 @@ FROM build AS build-api
 RUN rm -rf internal/webui/dist
 COPY --from=web-build /web/dist ./internal/webui/dist
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
-    go build -ldflags="-s -w" -tags webui -o /out/api ./cmd/api
+    go build -ldflags="-s -w" -tags webui -o /out/api ./cmd/api \
+ && mkdir -p /out/data
 
 FROM gcr.io/distroless/static-debian12:nonroot AS api
 COPY --from=build-api /out/api /api
 # One-shot schema migrations: `docker compose run --rm migrate` (entrypoint /opengtm-migrate).
 COPY --from=build /out/opengtm-migrate /opengtm-migrate
+COPY --from=build-api --chown=65532:65532 /out/data /home/nonroot/data
 USER nonroot:nonroot
 ENV API_ADDR=:8000
 EXPOSE 8000

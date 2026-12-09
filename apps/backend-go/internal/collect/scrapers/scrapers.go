@@ -42,8 +42,14 @@ const MapsTimeout = 150 * time.Second
 // specialization, "Address: ..." notes, source google_maps). A service error is returned; the
 // caller's strategy reports it and yields no leads, as legacy did on any scrape exception.
 func GoogleMaps(ctx context.Context, b Browser, query, city string, maxResults int, proxy browserclient.ProxyURL) ([]Place, error) {
+	timeout := MapsTimeout
+	if dl, ok := ctx.Deadline(); ok {
+		if rem := time.Until(dl) - 4*time.Second; rem > 5*time.Second && rem < timeout {
+			timeout = rem
+		}
+	}
 	res, err := b.GoogleMaps(ctx, browserclient.GoogleMapsRequest{Query: query, City: city, MaxResults: maxResults,
-		UpstreamProxy: proxy, Timeout: MapsTimeout})
+		UpstreamProxy: proxy, Timeout: timeout})
 	if err != nil {
 		return nil, err
 	}

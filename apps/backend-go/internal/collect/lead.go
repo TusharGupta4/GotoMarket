@@ -10,6 +10,8 @@ package collect
 import (
 	"encoding/json"
 	"time"
+
+	"github.com/debpalash/OpenGTM/apps/backend-go/internal/searchprofile"
 )
 
 // Lead is the legacy leadgen Lead dataclass (models.py). Field order and JSON names are the
@@ -61,9 +63,12 @@ type Lead struct {
 	YupchaValueProp     string `json:"yupcha_value_prop"`
 	CompanyNeed         string `json:"company_need"`
 	Notes               string `json:"notes"`
-	CreatedAt           string `json:"created_at"`
-	UpdatedAt           string `json:"updated_at"`
-	LastEnrichedAt      string `json:"last_enriched_at"`
+	CreatedAt           string                       `json:"created_at"`
+	UpdatedAt           string                       `json:"updated_at"`
+	LastEnrichedAt      string                       `json:"last_enriched_at"`
+	TargetType          string                       `json:"target_type,omitempty"`
+	SearchProfile       *searchprofile.SearchProfile `json:"-"`
+	SourceStrategy      string                       `json:"-"`
 }
 
 // now is the clock of Lead construction (a test seam).
@@ -138,6 +143,9 @@ func (l *Lead) SetFromMap(m map[string]any) {
 
 // Get makes *Lead a leadscore.Lead (the dataclass attributes by name).
 func (l *Lead) Get(key string) (any, bool) {
+	if key == "search_profile" && l.SearchProfile != nil {
+		return l.SearchProfile, true
+	}
 	v, ok := l.Map()[key]
 	return v, ok
 }

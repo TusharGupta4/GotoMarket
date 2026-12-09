@@ -29,13 +29,14 @@ import {
 import { Gate } from "@/components/gate"
 import { useLeaveConfirmation } from "@/features/navigation/leave-guard-provider"
 import { ProviderSettingsPanel } from "@/features/settings/provider-settings"
+import { BusinessProfilePanel } from "@/features/profiles/business-profile-panel"
 
-const SECTIONS = ["providers", "enrichment", "email", "agents", "pipeline", "integrations", "governance"]
+const SECTIONS = ["business", "providers", "enrichment", "email", "agents", "pipeline", "integrations", "governance"]
 
 export default function SettingsPage() {
   const [params] = useSearchParams()
   const requested = params.get("tab") ?? ""
-  const [section, setSection] = useState(SECTIONS.includes(requested) ? requested : "providers")
+  const [section, setSection] = useState(SECTIONS.includes(requested) ? requested : "business")
   // A link from an error or notification names the section to open.
   useEffect(() => { if (SECTIONS.includes(requested)) setSection(requested) }, [requested])
   const { request: confirmLeave } = useLeaveConfirmation()
@@ -49,6 +50,7 @@ export default function SettingsPage() {
       <PageHeader title="Settings" description="Manage providers, integrations, and workspace controls." />
       <Tabs className="px-3 pb-3" value={section} onValueChange={value => void changeSection(value)}>
         <TabsList className="settings-sections" aria-label="Settings sections">
+          <TabsTrigger value="business">Business</TabsTrigger>
           <TabsTrigger value="providers">AI Providers</TabsTrigger>
           <TabsTrigger value="enrichment">Enrichment</TabsTrigger>
           <TabsTrigger value="email">Email</TabsTrigger>
@@ -57,6 +59,10 @@ export default function SettingsPage() {
           <TabsTrigger value="integrations">Integrations</TabsTrigger>
           <TabsTrigger value="governance">Governance</TabsTrigger>
         </TabsList>
+
+        <TabsContent value="business" className="mt-4 space-y-3">
+          <BusinessProfilePanel />
+        </TabsContent>
 
         <TabsContent value="providers" className="mt-4 space-y-3">
           <ProviderSettingsPanel />

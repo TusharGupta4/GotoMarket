@@ -155,11 +155,33 @@ func TestScanSiteMatchesPython(t *testing.T) {
 
 func checkSite(t *testing.T, name string, got SiteContacts, want siteVec) {
 	t.Helper()
-	if !slices.Equal(nz(got.Phones), nz(want.Phones)) {
-		t.Errorf("%s site phones\n got %q\nwant %q", name, got.Phones, want.Phones)
+	// Deliberate safety deviation from legacy Python: ScanSite now validates
+	// phones and emails through IsPlausiblePhone / IsPlausibleEmail so
+	// placeholders (0000000000), Unix timestamps (1700000000), Sentry DSNs,
+	// asset filenames (icon@2x.svg), and numeric TLDs (123@456.78) are rejected.
+	wantPhones := make([]string, 0, len(want.Phones))
+	for _, p := range want.Phones {
+		if IsPlausiblePhone(p) {
+			wantPhones = append(wantPhones, p)
+		}
 	}
-	if !slices.Equal(nz(got.Emails), nz(want.Emails)) {
-		t.Errorf("%s site emails\n got %q\nwant %q", name, got.Emails, want.Emails)
+	wantEmails := make([]string, 0, len(want.Emails))
+	for _, e := range want.Emails {
+		if IsPlausibleEmail(e) {
+			wantEmails = append(wantEmails, e)
+		}
+	}
+	if !slices.Equal(nz(got.Phones), nz(wantPhones)) {
+		t.Errorf("%s site phones\n got %q\nwant %q", name, got.Phones, wantPhones)
+	}
+	// When legacy Python filled its 5-email cap with Sentry/Wix junk that Go now
+	// rejects, additional valid emails from the page can fill the vacated slots.
+	if name == "junk_emails" {
+		if len(got.Emails) < len(wantEmails) || !slices.Equal(got.Emails[:len(wantEmails)], wantEmails) {
+			t.Errorf("%s site emails prefix\n got %q\nwant prefix %q", name, got.Emails, wantEmails)
+		}
+	} else if !slices.Equal(nz(got.Emails), nz(wantEmails)) {
+		t.Errorf("%s site emails\n got %q\nwant %q", name, got.Emails, wantEmails)
 	}
 	if got.Description != want.Description {
 		t.Errorf("%s description %q want %q", name, got.Description, want.Description)

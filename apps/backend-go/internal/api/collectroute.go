@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -24,7 +25,10 @@ import (
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/httpx"
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/identity"
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/leadprogress"
+	"github.com/debpalash/OpenGTM/apps/backend-go/internal/postintel"
+	"github.com/debpalash/OpenGTM/apps/backend-go/internal/searchprofile"
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/wbcrud"
+	"github.com/debpalash/OpenGTM/apps/backend-go/internal/wsprofiles"
 )
 
 // maxCollectBody caps the request body of POST /api/collect (Python has no cap; the query is limited to
@@ -46,28 +50,39 @@ func collectEnqueueDefault(ctx context.Context, tx pgx.Tx, ws string, payload an
 	return collect.Enqueue(ctx, tx, "collect", ws, config.CollectExecutor(config.Getenv, ws), payload, fireKey)
 }
 
-// collectPayload is the queue payload in Python's dict order.
+// collectPayload is the queue payload in Python's dict order, with optional search_profile config.
 type collectPayload struct {
-	JobID       string `json:"job_id"`
-	Query       string `json:"query"`
-	Intent      string `json:"intent"`
-	WorkspaceID string `json:"workspace_id"`
-	Slug        string `json:"slug"`
+	JobID         string                       `json:"job_id"`
+	Query         string                       `json:"query"`
+	Intent        string                       `json:"intent"`
+	WorkspaceID   string                       `json:"workspace_id"`
+	Slug          string                       `json:"slug"`
+	SearchProfile *searchprofile.SearchProfile `json:"search_profile,omitempty"`
 }
 
 // collectResponse is the 200 body in Python's dict order.
 type collectResponse struct {
-	OK          bool   `json:"ok"`
-	JobID       string `json:"job_id"`
-	QueueJobID  int64  `json:"queue_job_id"`
-	Query       string `json:"query"`
-	Intent      string `json:"intent"`
-	WorkspaceID string `json:"workspace_id"`
+	OK            bool                         `json:"ok"`
+	JobID         string                       `json:"job_id"`
+	QueueJobID    int64                        `json:"queue_job_id"`
+	Query         string                       `json:"query"`
+	Intent        string                       `json:"intent"`
+	WorkspaceID   string                       `json:"workspace_id"`
+	SearchProfile *searchprofile.SearchProfile `json:"search_profile,omitempty"`
 }
 
 type collectBody struct {
-	Query  string
-	Intent *string
+	Query         string
+	QueryPresent  bool // body included "query" (even if empty)
+	Intent        *string
+	ProfileID     string
+	SearchProfile *searchprofile.SearchProfile
+	DiscoveryTier int    // 1 = 100 candidates, 2 = 500
+	TargetCount   int    // optional explicit budget; wins over tier when > 0
+	Mode          string // autonomous | exploratory (empty = inferred)
+	ProductID     string
+	ModuleID      string
+	Track         string // customer | investor (optional; defaults from profile/objective)
 }
 
 type collectCtxKey struct{}
@@ -119,7 +134,23 @@ func registerCollectRoute(r *httpx.Router, d Deps) {
 		identity.RequireRole("tables.write", "editor", "admin"))
 }
 
-// parse validates the CollectRequest model: query: str (required), intent: Optional[str], workspace_id: str = "".
+// RegisterSearchProfiles exposes GET /api/collect/profiles as a Go-native endpoint listing
+// configurable lead discovery presets (kept separate from RegisterCollect for Python parity tests).
+func RegisterSearchProfiles(r *httpx.Router, d Deps) {
+	if !d.leadgenRoutesEnabled("collect") {
+		return
+	}
+	h := &collectRoutes{d: d}
+	r.Handle("GET /api/collect/profiles", http.HandlerFunc(h.profiles), identity.Authenticate(d.Signer, d.Identity),
+		identity.Workspace(d.Identity))
+}
+
+func (h *collectRoutes) profiles(w http.ResponseWriter, _ *http.Request) {
+	writePy(w, map[string]any{"profiles": searchprofile.ListPresets()})
+}
+
+// parse validates the CollectRequest model. query is optional for autonomous discovery
+// (empty/missing + usable Target Strategy); exploratory still requires a non-empty query.
 // workspace_id is validated and then ignored (tenant identity comes from the authenticated context).
 func (h *collectRoutes) parse(w http.ResponseWriter, r *http.Request) (collectBody, bool) {
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxCollectBody))
@@ -136,18 +167,31 @@ func (h *collectRoutes) parse(w http.ResponseWriter, r *http.Request) (collectBo
 	strErr := func(field string, v any) httpx.FieldError {
 		return httpx.FieldError{Type: "string_type", Loc: []any{"body", field}, Msg: "Input should be a valid string", Input: v}
 	}
+	if v, ok := obj.Get("mode"); ok && v != nil {
+		if s, isStr := v.(string); !isStr {
+			errs = append(errs, strErr("mode", v))
+		} else {
+			out.Mode = strings.ToLower(strings.TrimSpace(s))
+		}
+	}
 	if v, ok := obj.Get("query"); !ok {
-		errs = append(errs, httpx.FieldError{Type: "missing", Loc: []any{"body", "query"}, Msg: "Field required", Input: obj})
-	} else if s, ok := v.(string); !ok {
-		errs = append(errs, strErr("query", v))
-	} else if n := utf8.RuneCountInString(s); n > h.maxChars {
-		errs = append(errs, httpx.FieldError{Type: "string_too_long", Loc: []any{"body", "query"}, Input: s,
-			Msg: fmt.Sprintf("String should have at most %d character%s", h.maxChars, plural(h.maxChars)), Ctx: map[string]any{"max_length": h.maxChars}})
-	} else if strings.ContainsRune(s, 0) { // Postgres cannot store NUL; Python answers 500 (audit F12)
-		errs = append(errs, httpx.FieldError{Type: "value_error", Loc: []any{"body", "query"}, Input: s,
-			Msg: "Value error, string contains a NUL byte"})
+		// Autonomous discovery may omit query; exploratory still requires the field (Python parity).
+		if out.Mode != "autonomous" {
+			errs = append(errs, httpx.FieldError{Type: "missing", Loc: []any{"body", "query"}, Msg: "Field required", Input: obj})
+		}
 	} else {
-		out.Query = s
+		out.QueryPresent = true
+		if s, ok := v.(string); !ok {
+			errs = append(errs, strErr("query", v))
+		} else if n := utf8.RuneCountInString(s); n > h.maxChars {
+			errs = append(errs, httpx.FieldError{Type: "string_too_long", Loc: []any{"body", "query"}, Input: s,
+				Msg: fmt.Sprintf("String should have at most %d character%s", h.maxChars, plural(h.maxChars)), Ctx: map[string]any{"max_length": h.maxChars}})
+		} else if strings.ContainsRune(s, 0) { // Postgres cannot store NUL; Python answers 500 (audit F12)
+			errs = append(errs, httpx.FieldError{Type: "value_error", Loc: []any{"body", "query"}, Input: s,
+				Msg: "Value error, string contains a NUL byte"})
+		} else {
+			out.Query = s
+		}
 	}
 	if v, ok := obj.Get("intent"); ok && v != nil {
 		if s, ok := v.(string); !ok {
@@ -162,6 +206,77 @@ func (h *collectRoutes) parse(w http.ResponseWriter, r *http.Request) (collectBo
 	if v, ok := obj.Get("workspace_id"); ok {
 		if _, isStr := v.(string); !isStr {
 			errs = append(errs, strErr("workspace_id", v))
+		}
+	}
+	if v, ok := obj.Get("profile_id"); ok && v != nil {
+		if s, isStr := v.(string); !isStr {
+			errs = append(errs, strErr("profile_id", v))
+		} else {
+			out.ProfileID = strings.TrimSpace(s)
+		}
+	}
+	if v, ok := obj.Get("search_profile"); ok && v != nil {
+		b, merr := json.Marshal(v)
+		if merr != nil {
+			errs = append(errs, httpx.FieldError{Type: "dict_type", Loc: []any{"body", "search_profile"}, Msg: "Input should be a valid object", Input: v})
+		} else if sp, derr := searchprofile.DecodeJSON(b); derr != nil {
+			errs = append(errs, httpx.FieldError{Type: "dict_type", Loc: []any{"body", "search_profile"}, Msg: "Input should be a valid search profile object", Input: v})
+		} else {
+			out.SearchProfile = sp
+		}
+	}
+	if out.ProfileID != "" {
+		if out.SearchProfile == nil {
+			out.SearchProfile = &searchprofile.SearchProfile{ProfileID: out.ProfileID}
+		} else if out.SearchProfile.ProfileID == "" {
+			out.SearchProfile.ProfileID = out.ProfileID
+		}
+	}
+	if v, ok := obj.Get("discovery_tier"); ok && v != nil {
+		switch n := v.(type) {
+		case float64:
+			out.DiscoveryTier = int(n)
+		case int:
+			out.DiscoveryTier = n
+		case json.Number:
+			i, _ := n.Int64()
+			out.DiscoveryTier = int(i)
+		default:
+			errs = append(errs, httpx.FieldError{Type: "int_type", Loc: []any{"body", "discovery_tier"}, Msg: "Input should be a valid integer", Input: v})
+		}
+	}
+	if v, ok := obj.Get("target_count"); ok && v != nil {
+		switch n := v.(type) {
+		case float64:
+			out.TargetCount = int(n)
+		case int:
+			out.TargetCount = n
+		case json.Number:
+			i, _ := n.Int64()
+			out.TargetCount = int(i)
+		default:
+			errs = append(errs, httpx.FieldError{Type: "int_type", Loc: []any{"body", "target_count"}, Msg: "Input should be a valid integer", Input: v})
+		}
+	}
+	if v, ok := obj.Get("product_id"); ok && v != nil {
+		if s, isStr := v.(string); !isStr {
+			errs = append(errs, strErr("product_id", v))
+		} else {
+			out.ProductID = strings.TrimSpace(s)
+		}
+	}
+	if v, ok := obj.Get("module_id"); ok && v != nil {
+		if s, isStr := v.(string); !isStr {
+			errs = append(errs, strErr("module_id", v))
+		} else {
+			out.ModuleID = strings.TrimSpace(s)
+		}
+	}
+	if v, ok := obj.Get("track"); ok && v != nil {
+		if s, isStr := v.(string); !isStr {
+			errs = append(errs, strErr("track", v))
+		} else {
+			out.Track = strings.ToLower(strings.TrimSpace(s))
 		}
 	}
 	if errs != nil {
@@ -189,12 +304,60 @@ func newCollectJobID() string {
 func (h *collectRoutes) start(w http.ResponseWriter, r *http.Request) {
 	body, _ := r.Context().Value(collectCtxKey{}).(collectBody)
 	query := collectintent.PyStrip(body.Query)
-	if query == "" {
+	// Autonomous requires an explicit mode (empty query alone keeps Python 400 parity).
+	autonomous := body.Mode == "autonomous"
+	if !autonomous && query == "" {
 		httpx.Detail(w, http.StatusBadRequest, "query is required")
 		return
 	}
+
+	wc, _ := identity.WorkspaceFrom(r.Context())
+	var (
+		resolvedProfile *searchprofile.SearchProfile
+		discoveryCtx    *wsprofiles.DiscoveryContext
+		track           = postintel.TrackCustomer
+	)
+
+	if autonomous {
+		synth, sp, err := h.synthesizeAutonomous(r.Context(), wc.WorkspaceID, body)
+		if err != nil {
+			switch {
+			case errors.Is(err, wsprofiles.ErrStrategyNotUsable):
+				httpx.Detail(w, http.StatusConflict, "Approved non-stale target strategy required for autonomous discovery")
+			case errors.Is(err, wsprofiles.ErrInvalidTargetScope):
+				httpx.Detail(w, http.StatusBadRequest, err.Error())
+			default:
+				h.d.logger().Error("collect: autonomous synthesize failed", "err_type", errTypeName(err))
+				httpx.Detail(w, http.StatusInternalServerError, "Internal Server Error")
+			}
+			return
+		}
+		if query == "" {
+			query = synth.Query
+		}
+		resolvedProfile = sp
+		discoveryCtx = &synth.Context
+		track = synth.Context.DiscoveryTrack
+	} else if body.SearchProfile != nil {
+		resolvedProfile = searchprofile.Resolve(r.Context(), query, body.SearchProfile, nil)
+	}
+	if resolvedProfile != nil {
+		if body.ProductID != "" {
+			resolvedProfile.ProductID = body.ProductID
+		}
+		if body.ModuleID != "" {
+			resolvedProfile.ModuleID = body.ModuleID
+		}
+		if autonomous {
+			resolvedProfile.DiscoveryMode = "autonomous"
+		} else {
+			resolvedProfile.DiscoveryMode = "exploratory"
+		}
+		track = postintel.TrackFromProfile(resolvedProfile)
+	}
+
 	decision := collectintent.Decide(query, body.Intent)
-	if decision.ClarificationRequired {
+	if decision.ClarificationRequired && !autonomous {
 		// A successful interpretation, not an error: no ledger row and no queue row exist.
 		out := wbcrud.NewObj()
 		out.Set("ok", false)
@@ -207,8 +370,12 @@ func (h *collectRoutes) start(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteJSON(w, http.StatusOK, out)
 		return
 	}
+	if autonomous && decision.ClarificationRequired {
+		// Autonomous synthesis already produced a concrete market query; force market_search.
+		market := "market_search"
+		decision = collectintent.Decide(query, &market)
+	}
 
-	wc, _ := identity.WorkspaceFrom(r.Context())
 	jobID := newCollectJobID()
 	if collectNewID != nil {
 		jobID = collectNewID()
@@ -217,12 +384,53 @@ func (h *collectRoutes) start(w http.ResponseWriter, r *http.Request) {
 	if collectEnqueue != nil {
 		enqueue = collectEnqueue
 	}
-	payload := collectPayload{JobID: jobID, Query: query, Intent: decision.Intent, WorkspaceID: wc.WorkspaceID, Slug: wc.Slug}
+	payload := collectPayload{JobID: jobID, Query: query, Intent: decision.Intent, WorkspaceID: wc.WorkspaceID, Slug: wc.Slug, SearchProfile: resolvedProfile}
+	intentJSON := collectIntentDetails(decision)
+	if resolvedProfile != nil {
+		if enhanced, ok := appendSearchProfileToDetails(intentJSON, resolvedProfile); ok {
+			intentJSON = enhanced
+		}
+	}
+	var tier, target int
+	if autonomous {
+		tier, target = collect.ResolveAutonomousDiscoveryTarget(body.DiscoveryTier, body.TargetCount)
+	} else {
+		tier, target = collect.ResolveDiscoveryTarget(body.DiscoveryTier, body.TargetCount)
+	}
+	intentJSON = collect.MergeDiscoveryIntoDetails(intentJSON, collect.DiscoveryPlan{
+		Tier: tier, TargetCount: target, Resume: collect.DiscoveryResume{StrategyPages: map[string]int{}},
+	})
+	intentJSON = collect.MergeCollectionTrackIntoDetails(intentJSON, track, resolvedProfile)
+	if discoveryCtx != nil {
+		discoveryCtx.SynthesizedPlan.Tier = tier
+		discoveryCtx.SynthesizedPlan.TargetCount = target
+		intentJSON = collect.MergeDiscoveryContextPins(intentJSON, map[string]any{
+			"business_profile_version": discoveryCtx.BusinessProfileVersion,
+			"product_id":               discoveryCtx.ProductID,
+			"module_id":                discoveryCtx.ModuleID,
+			"target_strategy_id":       discoveryCtx.TargetStrategyID,
+			"target_strategy_version":  discoveryCtx.TargetStrategyVersion,
+			"business_objective":       discoveryCtx.BusinessObjective,
+			"discovery_track":          discoveryCtx.DiscoveryTrack,
+			"mode":                     discoveryCtx.Mode,
+			"synthesized_plan":         discoveryCtx.SynthesizedPlan,
+		})
+	} else if autonomous {
+		intentJSON = collect.MergeDiscoveryContextPins(intentJSON, map[string]any{"mode": "autonomous"})
+	} else {
+		intentJSON = collect.MergeDiscoveryContextPins(intentJSON, map[string]any{"mode": "exploratory"})
+	}
+
 	var queueID int64
 	// The ledger row and the queue row commit together or not at all (Python cannot: two databases, so it
 	// compensates with a failed row; here a rolled-back transaction leaves nothing behind).
 	err := wc.Tx(r.Context(), func(tx pgx.Tx) error {
-		if err := collectledger.Create(r.Context(), tx, wc.WorkspaceID, jobID, query, decision.Intent, collectIntentDetails(decision), time.Now().UTC()); err != nil {
+		if err := collectledger.Create(r.Context(), tx, wc.WorkspaceID, jobID, query, decision.Intent, intentJSON, time.Now().UTC()); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(r.Context(), `
+			UPDATE collection_jobs SET tier = $1
+			WHERE id = $2 AND workspace_id = current_setting('app.workspace_id', true)`, tier, jobID); err != nil {
 			return err
 		}
 		id, err := enqueue(r.Context(), tx, wc.WorkspaceID, payload, "collect:"+wc.WorkspaceID+":"+jobID)
@@ -254,7 +462,129 @@ func (h *collectRoutes) start(w http.ResponseWriter, r *http.Request) {
 		{Key: "message", Val: "Collection queued: " + query},
 	})
 	httpx.WriteJSON(w, http.StatusOK, collectResponse{OK: true, JobID: jobID, QueueJobID: queueID, Query: query,
-		Intent: decision.Intent, WorkspaceID: wc.WorkspaceID})
+		Intent: decision.Intent, WorkspaceID: wc.WorkspaceID, SearchProfile: resolvedProfile})
+}
+
+type autonomousSynth struct {
+	Query   string
+	Context wsprofiles.DiscoveryContext
+}
+
+func (h *collectRoutes) synthesizeAutonomous(ctx context.Context, workspaceID string, body collectBody) (autonomousSynth, *searchprofile.SearchProfile, error) {
+	if h.d.Pool == nil {
+		return autonomousSynth{}, nil, wsprofiles.ErrStrategyNotUsable
+	}
+	store := &wsprofiles.Store{Pool: h.d.Pool}
+	svc := &wsprofiles.Service{Store: store}
+
+	biz, bizProf, err := svc.LoadApprovedBusiness(ctx, workspaceID)
+	if err != nil {
+		return autonomousSynth{}, nil, err
+	}
+	if bizProf.ID == "" {
+		return autonomousSynth{}, nil, wsprofiles.ErrStrategyNotUsable
+	}
+
+	kind := wsprofiles.KindCustomerICP
+	objective := searchprofile.ObjectiveCustomers
+	track := postintel.TrackCustomer
+	switch body.Track {
+	case "investor", "investors":
+		kind = wsprofiles.KindInvestorTarget
+		objective = searchprofile.ObjectiveInvestors
+		track = postintel.TrackInvestor
+	}
+	if body.SearchProfile != nil {
+		role := searchprofile.EffectiveTargetRole(body.SearchProfile)
+		if role != "" {
+			kind = wsprofiles.TargetKindForObjective(role)
+		}
+		if body.SearchProfile.Objective != "" {
+			objective = body.SearchProfile.Objective
+		}
+	}
+	if kind == wsprofiles.KindInvestorTarget {
+		track = postintel.TrackInvestor
+		objective = searchprofile.ObjectiveInvestors
+	}
+
+	productID, moduleID := body.ProductID, body.ModuleID
+	scopeKey := ""
+	if kind == wsprofiles.KindCustomerICP {
+		scopeKey = wsprofiles.BuildScopeKey(kind, productID, moduleID)
+	}
+	target, targetProf, err := svc.LoadUsableTarget(ctx, workspaceID, kind, scopeKey)
+	if err != nil {
+		return autonomousSynth{}, nil, err
+	}
+
+	product, module, err := findAutonomousProductModule(biz, productID, moduleID)
+	if err != nil {
+		return autonomousSynth{}, nil, err
+	}
+	if product.ID != "" {
+		productID = product.ID
+	}
+	if module.ID != "" {
+		moduleID = module.ID
+	}
+
+	tier, targetCount := collect.ResolveAutonomousDiscoveryTarget(body.DiscoveryTier, body.TargetCount)
+	plan, core := wsprofiles.SynthesizeDiscoveryPlan(biz, target, kind, product, module, tier, targetCount)
+
+	sp := body.SearchProfile
+	if sp == nil {
+		sp = &searchprofile.SearchProfile{}
+	} else {
+		cp := *sp
+		sp = &cp
+	}
+	sp.Objective = objective
+	sp.ProductID = productID
+	sp.ModuleID = moduleID
+	sp.DiscoveryMode = "autonomous"
+	sp.IsLegacyDefault = false
+	wsprofiles.ApplyToSearchProfile(sp, biz, target, kind)
+	wsprofiles.ApplyProductModuleContext(sp, biz, productID, moduleID)
+	wsprofiles.ApplySynthesizedPlanToProfileWithTarget(sp, plan, kind, target)
+	// Autonomous profiles must not merge SaaS/edu legacy presets via Resolve.
+	sp = wsprofiles.FinalizeAutonomousProfile(sp, core)
+
+	dctx := wsprofiles.DiscoveryContext{
+		BusinessProfileVersion: bizProf.Version,
+		ProductID:              productID,
+		ModuleID:               moduleID,
+		TargetStrategyID:       targetProf.ID,
+		TargetStrategyVersion:  targetProf.Version,
+		BusinessObjective:      objective,
+		DiscoveryTrack:         track,
+		Mode:                   "autonomous",
+		SynthesizedPlan:        plan,
+	}
+	return autonomousSynth{Query: core, Context: dctx}, sp, nil
+}
+
+func findAutonomousProductModule(biz wsprofiles.BusinessData, productID, moduleID string) (wsprofiles.Product, wsprofiles.Module, error) {
+	if productID == "" && moduleID == "" {
+		return wsprofiles.Product{}, wsprofiles.Module{}, nil
+	}
+	return wsprofiles.FindProductModule(biz, productID, moduleID)
+}
+
+func appendSearchProfileToDetails(baseJSON string, sp *searchprofile.SearchProfile) (string, bool) {
+	if sp == nil {
+		return baseJSON, false
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(baseJSON), &m); err != nil || m == nil {
+		return baseJSON, false
+	}
+	m["search_profile"] = sp
+	b, err := json.Marshal(m)
+	if err != nil {
+		return baseJSON, false
+	}
+	return string(b), true
 }
 
 // collectIntentDetails is json.dumps(decision.to_dict()): default separators (", " and ": "), keys in

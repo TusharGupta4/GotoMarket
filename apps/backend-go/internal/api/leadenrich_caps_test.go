@@ -24,6 +24,9 @@ func runWebResearch(t *testing.T, handler http.HandlerFunc) (string, *fakeLeadSt
 	h := newTestRoutes(store, nil)
 	h.log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	h.httpc = srv.Client()
+	h.searcher = &fakeSearcher{results: map[string][]map[string]any{
+		"Acme": {{"title": "Acme", "href": "https://acme.example", "body": "Acme makes widgets."}},
+	}}
 	h.newLLM = func(context.Context, string) llmBundle {
 		return llmBundle{Extract: nlcolumn.LLM(nil), Chat: fakeChat{p: llm.ChatProvider{ID: "x", APIKey: "k", BaseURL: srv.URL, Model: "m", OpenAICompatible: true}}}
 	}

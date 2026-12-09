@@ -175,22 +175,27 @@ func (r *redirector) RoundTrip(req *http.Request) (*http.Response, error) {
 	return &http.Response{StatusCode: status, Header: h, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 }
 
-// guarded_get: every redirect hop is re-checked; a hop to a metadata address
-// is never requested.
+// Every redirect hop is re-checked; a hop to a metadata address is never
+// requested, while safe relative redirects (/about -> /about-us) are followed.
 func TestDeepScraperRedirectGuard(t *testing.T) {
+	resetSiteMemory()
 	rt := &redirector{}
 	out, err := deepScraper{MaxPages: 1}.Enrich(context.Background(), &http.Client{Transport: rt}, nil,
 		providers.Input{Lead: map[string]any{"website": "https://ex.com"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, h := range rt.hops {
+	sawAboutRedirect := false
+	for i, h := range rt.hops {
 		if strings.Contains(h, "169.254") {
 			t.Fatalf("requested %s", h)
 		}
+		if h == "https://ex.com/about" && i+1 < len(rt.hops) && rt.hops[i+1] == "https://ex.com/about-us" {
+			sawAboutRedirect = true
+		}
 	}
-	if len(rt.hops) < 3 || rt.hops[1] != "https://ex.com/about" || rt.hops[2] != "https://ex.com/about-us" {
-		t.Fatalf("hops %v", rt.hops)
+	if !sawAboutRedirect {
+		t.Fatalf("expected /about -> /about-us redirect sequence, hops=%v", rt.hops)
 	}
 	if out.Error != "No data extracted from 1 pages" { // only "/" feeds the description
 		t.Fatalf("%+v", out)

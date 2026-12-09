@@ -222,6 +222,11 @@ var (
 		"aeroleads.com", "lusha.com", "apollo.io", "zoominfo.com", "rocketreach.co", "clearbit.com", "snov.io", "hunter.io",
 		"crunchbase.com", "owler.com", "tracxn.com", "wellfound.com", "angellist.com", "yourstory.com",
 		"mordorintelligence.com", "rankexdigital.com",
+		"collegedunia.com", "collegedekho.com", "careers360.com", "shiksha.com", "findmycollege.com",
+		"collegepune.com", "getmyuni.com", "targetadmission.com", "collegepravesh.com", "vidyavision.com",
+		"collegesearch.in", "aglasem.com", "indiastudychannel.com", "minglebox.com", "collegedisha.com",
+		"admission24.com", "sarvgyan.com", "eduvidya.com", "careermantra.net", "studyguideindia.com",
+		"highereducationdigest.com", "jagranjosh.com", "embibe.com",
 	}
 )
 

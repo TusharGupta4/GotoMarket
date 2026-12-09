@@ -193,6 +193,79 @@ var deviations = map[string]func(o *wbcrud.Obj){
 		}
 		o.Set("fields", nf)
 	},
+	// Phase 1 Task 1 safety deviations:
+	// - website_scraper / deep_scraper mark discovered emails with email_confidence="discovered".
+	// - deep_scraper no longer infers company_size from weak keywords ("small"/"startup").
+	// - deep_scraper no longer fabricates pattern_guess emails from team member names.
+	// - deep_scraper rejects placeholder example.com emails.
+	"ws_full": func(o *wbcrud.Obj) {
+		f, _ := o.Get("fields")
+		old := f.(*wbcrud.Obj)
+		nf := wbcrud.NewObj()
+		for _, k := range old.Keys() {
+			v, _ := old.Get(k)
+			nf.Set(k, v)
+			if k == "email" {
+				nf.Set("email_confidence", "discovered")
+			}
+		}
+		o.Set("fields", nf)
+	},
+	"deep_full": func(o *wbcrud.Obj) {
+		f, _ := o.Get("fields")
+		old := f.(*wbcrud.Obj)
+		nf := wbcrud.NewObj()
+		for _, k := range old.Keys() {
+			v, _ := old.Get(k)
+			nf.Set(k, v)
+			if k == "email" {
+				nf.Set("email_confidence", "discovered")
+			}
+		}
+		o.Set("fields", nf)
+	},
+	"deep_plain": func(o *wbcrud.Obj) {
+		f, _ := o.Get("fields")
+		old := f.(*wbcrud.Obj)
+		nf := wbcrud.NewObj()
+		for _, k := range old.Keys() {
+			if k == "company_size" {
+				continue // weak keyword "small"/"startup" no longer inferred as "1-10"
+			}
+			v, _ := old.Get(k)
+			nf.Set(k, v)
+			if k == "email" {
+				nf.Set("email_confidence", "discovered")
+			}
+		}
+		o.Set("fields", nf)
+	},
+	"deep_team_only": func(o *wbcrud.Obj) {
+		f, _ := o.Get("fields")
+		old := f.(*wbcrud.Obj)
+		nf := wbcrud.NewObj()
+		for _, k := range old.Keys() {
+			if k == "email" || k == "email_confidence" {
+				continue // fabricated pattern_guess email is no longer generated
+			}
+			v, _ := old.Get(k)
+			nf.Set(k, v)
+		}
+		o.Set("fields", nf)
+	},
+	"deep_ldjson_variants": func(o *wbcrud.Obj) {
+		f, _ := o.Get("fields")
+		old := f.(*wbcrud.Obj)
+		nf := wbcrud.NewObj()
+		for _, k := range old.Keys() {
+			if k == "email" {
+				continue // example.com placeholder email rejected by IsPlausibleEmail
+			}
+			v, _ := old.Get(k)
+			nf.Set(k, v)
+		}
+		o.Set("fields", nf)
+	},
 }
 
 func loadScenarios(t *testing.T) []scenario {
@@ -278,9 +351,51 @@ func TestProviderVectors(t *testing.T) {
 			if calls == nil {
 				cb = []byte("[]")
 			}
+			if sc.Provider == "deep_scraper" {
+				// deep_scraper now uses leadweb.CrawlSite (robots.txt + sitemap
+				// discovery + priority BFS, omitting /privacy), so exact legacy
+				// 14-path call sequences are superseded by crawler invariants.
+				if canonJSON(t, sc.Calls) == "[]" {
+					if len(calls) != 0 {
+						t.Errorf("calls\n got %s\nwant []", cb)
+					}
+					return
+				}
+				assertDeepCrawlerCalls(t, calls)
+				return
+			}
 			if g, w := canonJSON(t, cb), canonJSON(t, sc.Calls); g != w {
 				t.Errorf("calls\n got %s\nwant %s", g, w)
 			}
 		})
+	}
+}
+
+func assertDeepCrawlerCalls(t *testing.T, calls []any) {
+	t.Helper()
+	robotsIdx, homeIdx := -1, -1
+	for i, c := range calls {
+		pair, ok := c.([]any)
+		if !ok || len(pair) < 2 {
+			continue
+		}
+		u, _ := pair[1].(string)
+		if strings.HasSuffix(u, "/robots.txt") && robotsIdx < 0 {
+			robotsIdx = i
+		}
+		if strings.HasSuffix(u, "/") && !strings.Contains(strings.TrimSuffix(u, "/"), "/") == false {
+			if strings.Count(u, "/") == 3 && homeIdx < 0 {
+				homeIdx = i
+			}
+		}
+		if strings.HasSuffix(u, "/privacy") {
+			t.Errorf("deep_scraper should not fetch excluded /privacy path: %s", u)
+		}
+	}
+	if robotsIdx < 0 {
+		t.Errorf("expected /robots.txt check before crawling, calls=%v", calls)
+	}
+	if homeIdx >= 0 && robotsIdx > homeIdx {
+		t.Errorf("expected /robots.txt (%d) before homepage (%d), calls=%v", robotsIdx, homeIdx, calls)
 	}
 }

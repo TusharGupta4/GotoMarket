@@ -55,6 +55,31 @@ function ScoreBadge({ score, tier }: { score: number; tier: string }) {
   )
 }
 
+function leadTargetRole(lead: Lead): "customer" | "investor" | "partner" | "" {
+  if (lead.field_provenance) {
+    try {
+      const fp = JSON.parse(lead.field_provenance) as Record<string, unknown>
+      const raw = String(fp?.target_type ?? fp?.target_role ?? "").toLowerCase().trim()
+      if (raw === "investor" || raw === "investors") return "investor"
+      if (raw === "partner" || raw === "partners") return "partner"
+      if (raw === "customer" || raw === "customers") return "customer"
+    } catch {
+      // ignore malformed provenance JSON
+    }
+  }
+  const spec = (lead.specialization || "").trim()
+  if (spec.startsWith("Investor ·") || spec === "Investor") return "investor"
+  if (spec.startsWith("Partner ·") || spec === "Partner") return "partner"
+  if (spec.startsWith("Customer ·") || spec === "Customer") return "customer"
+  return ""
+}
+
+const TARGET_ROLE_BADGE: Record<"customer" | "investor" | "partner", { label: string; className: string }> = {
+  customer: { label: "Customer", className: "border-blue-500/30 text-blue-400" },
+  investor: { label: "Investor", className: "border-purple-500/30 text-purple-400" },
+  partner:  { label: "Partner",  className: "border-emerald-500/30 text-emerald-400" },
+}
+
 // ── Audiences (workspace-scoped, server-persisted dynamic segments) ──
 type LeadFilters = {
   city: string; tier: string; status: string; source: string
@@ -124,7 +149,13 @@ export default function LeadsPage() {
   }
   const activeFilterCount = Object.values(f).filter(Boolean).length
 
+  const [targetRole, setTargetRole] = useState<string>("all")
   const { data: leads, isLoading, refetch } = useLeads(filters)
+  const displayedLeads = useMemo(() => {
+    const list = leads ?? []
+    if (targetRole === "all") return list
+    return list.filter((l) => leadTargetRole(l) === targetRole)
+  }, [leads, targetRole])
   const { data: stats } = useStats()
   const { data: filterOptions } = useFilters()
   const { data: audiences = [] } = useAudiences()
@@ -164,12 +195,22 @@ export default function LeadsPage() {
             {domain && (
               <Globe aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
             )}
-            <div className="min-w-0 truncate">
+            <div className="min-w-0 truncate flex items-center gap-1.5">
               <EditableCell
                 value={row.original.company}
                 onSave={(v) => updateLeadMut.mutate({ id: row.original.id, fields: { company: v } })}
                 className="font-medium text-xs"
               />
+              {(() => {
+                const role = leadTargetRole(row.original)
+                if (!role) return null
+                const cfg = TARGET_ROLE_BADGE[role]
+                return (
+                  <Badge variant="outline" className={`text-[10px] px-1 py-0 h-4 shrink-0 ${cfg.className}`}>
+                    {cfg.label}
+                  </Badge>
+                )
+              })()}
               {row.original.specialization && (
                 <span className="text-xs text-muted-foreground/60 ml-1 truncate">{row.original.specialization}</span>
               )}
@@ -481,6 +522,18 @@ export default function LeadsPage() {
             </Select>
           )}
 
+          <Select value={targetRole} onValueChange={(v) => setTargetRole(v ?? "all")}>
+            <SelectTrigger className="h-7 w-[112px] text-xs">
+              <SelectValue placeholder="Target" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">All targets</SelectItem>
+              <SelectItem value="customer">Customers</SelectItem>
+              <SelectItem value="investor">Investors</SelectItem>
+              <SelectItem value="partner">Partners</SelectItem>
+            </SelectContent>
+          </Select>
+
           {/* Advanced filters */}
           <Popover>
             <PopoverTrigger
@@ -606,7 +659,7 @@ export default function LeadsPage() {
         ) : (
           <DataTable
             columns={columns}
-            data={leads ?? []}
+            data={displayedLeads}
             searchKey="company"
             searchPlaceholder="Filter companies..."
             onRowClick={(lead) => navigate(`/leads/${lead.id}`)}

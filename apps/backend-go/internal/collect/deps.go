@@ -24,6 +24,11 @@ type Web interface {
 	Fetch(ctx context.Context, url string, tier int, timeout time.Duration) (text string, ok bool)
 }
 
+// PageSearcher is an optional Web extension for SERP pagination (Phase 2).
+type PageSearcher interface {
+	SearchPage(ctx context.Context, query string, maxResults, offset int) []leadweb.Hit
+}
+
 // Discovery is the browser-service scrapers (production: internal/collect/scrapers).
 type Discovery interface {
 	Maps(ctx context.Context, query, city string, maxResults int) ([]scrapers.Place, error)
@@ -76,6 +81,7 @@ type Knobs struct {
 	EmailWaterfallBudget int           // EMAIL_WATERFALL_BUDGET (15)
 	DeliverabilityBudget int           // DELIVERABILITY_BUDGET (20)
 	SourceReliability    bool          // SOURCE_RELIABILITY_RANKING (false)
+	ModernProfiles       bool          // COLLECT_MODERN_PROFILES (true in production worker, false in legacy vectors)
 	SearchTimeout        time.Duration // DDG_SEARCH_TIMEOUT (25 s)
 	StrategyTimeout      time.Duration // 180 s
 }

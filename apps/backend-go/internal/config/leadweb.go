@@ -53,6 +53,7 @@ type LeadwebSettings struct {
 	SearxngURL    string        // SEARXNG_URL (default http://localhost:8888)
 	SearxEngines  string        // SEARXPOOL_DEFAULT_ENGINES (default bing,qwant,yahoo)
 	SearxDisabled bool          // SEARXNG_DISABLE (1/true/yes)
+	SearxExplicit bool          // true only when SEARXPOOL_URL or SEARXNG_URL is explicitly set
 	SearxTimeout  time.Duration // SEARXNG_HTTP_TIMEOUT seconds (default 12)
 
 	// gosom/google-maps-scraper REST sidecar
@@ -155,9 +156,11 @@ func LeadwebFrom(get func(string) string) (LeadwebSettings, error) {
 	s.ProxyList = Secret(get("PROXY_LIST"))
 	if v, ok := raw("SEARXPOOL_URL"); ok {
 		s.SearxPoolURL = v
+		s.SearxExplicit = true
 	}
 	if v, ok := raw("SEARXNG_URL"); ok {
 		s.SearxngURL = v
+		s.SearxExplicit = true
 	}
 	s.SearxPoolURL = strings.TrimRight(s.SearxPoolURL, "/")
 	s.SearxngURL = strings.TrimRight(s.SearxngURL, "/")

@@ -12,7 +12,9 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/collectledger"
+	"github.com/debpalash/OpenGTM/apps/backend-go/internal/postintel"
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/queue"
+	"github.com/debpalash/OpenGTM/apps/backend-go/internal/searchprofile"
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/tenancy"
 )
 
@@ -37,11 +39,12 @@ type Deps struct {
 }
 
 type collectPayload struct {
-	JobID       string `json:"job_id"`
-	Query       string `json:"query"`
-	Intent      string `json:"intent"`
-	WorkspaceID string `json:"workspace_id"`
-	Slug        string `json:"slug"`
+	JobID         string                       `json:"job_id"`
+	Query         string                       `json:"query"`
+	Intent        string                       `json:"intent"`
+	WorkspaceID   string                       `json:"workspace_id"`
+	Slug          string                       `json:"slug"`
+	SearchProfile *searchprofile.SearchProfile `json:"search_profile,omitempty"`
 }
 
 // claimTenant decodes the payload into dst and returns the job's tenant. The tenant comes ONLY
@@ -89,15 +92,16 @@ func HandleCollect(ctx context.Context, d Deps, c *queue.Claim) error {
 		p.Intent = intent
 	}
 	switch status {
-	case "cancelled", "done", "failed", "running":
-		// Redelivery (lease lost after the run finished, a duplicate delivery) or a cancelled job:
+	case "cancelled", "done", "failed", "running", "paused":
+		// Redelivery (lease lost after the run finished, a duplicate delivery) or a cancelled/paused job:
 		// never re-run — no second LLM bill, provider calls or events. A failed row is final here
 		// (a queue retry requeues it to pending first); a running row belongs to a live run.
 		return nil
 	}
 	r := d.For(ws)
+	intentDetails, _ := led.GetIntentDetails(ctx, p.JobID)
 	err = r.Process(ctx, Job{ID: p.JobID, Query: p.Query, Intent: p.Intent, WorkspaceID: ws,
-		Ledger: led, Store: PgStore{d.Pool, ws}, Emit: d.Emit(ws)})
+		IntentDetails: intentDetails, Profile: p.SearchProfile, Ledger: led, Store: PgStore{d.Pool, ws}, Emit: d.Emit(ws)})
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -115,6 +119,22 @@ func HandleCollect(ctx context.Context, d Deps, c *queue.Claim) error {
 		return nil
 	}
 	if st == "done" || st == "cancelled" {
+		if st == "done" {
+			// Phase 3/4: budget-gated async intel. Track comes from the SearchProfile /
+			// stamped intent_details (customer|investor), NEVER from generic intents
+			// like market_search.
+			track := resolvePostCollectTrack(p.SearchProfile, intentDetails)
+			if latest, err := led.GetIntentDetails(context.WithoutCancel(ctx), p.JobID); err == nil && latest != "" {
+				if stamped := postintel.TrackFromIntentDetails(latest); stamped != "" {
+					track = stamped
+				} else {
+					track = resolvePostCollectTrack(p.SearchProfile, latest)
+				}
+			}
+			if err := postintel.EnqueueAfterCollect(context.WithoutCancel(ctx), d.Pool, ws, p.JobID, track); err != nil {
+				_ = err
+			}
+		}
 		return nil
 	}
 	if msg != "" {
@@ -124,6 +144,13 @@ func HandleCollect(ctx context.Context, d Deps, c *queue.Claim) error {
 		return err
 	}
 	return fmt.Errorf("collection ended in %s", or(st, "unknown"))
+}
+
+func resolvePostCollectTrack(profile *searchprofile.SearchProfile, intentDetails string) string {
+	if t := postintel.TrackFromIntentDetails(intentDetails); t != "" {
+		return t
+	}
+	return postintel.TrackFromProfile(profile)
 }
 
 // RegisterFailureHook registers reconcile_collect_job_failure for collect jobs: after the queue

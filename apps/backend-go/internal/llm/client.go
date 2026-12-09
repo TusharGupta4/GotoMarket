@@ -225,6 +225,8 @@ func (c *Client) Providers(ctx context.Context) []Provider {
 	if p, ok := c.providerConfig(ctx, def); ok {
 		out = append(out, p)
 		seen[def] = true
+	} else if def != "" && c.o.Log != nil {
+		c.o.Log.Warn("llm: configured default provider unavailable or unsupported; falling back", "default_provider", def)
 	}
 	for _, id := range ProviderOrder {
 		if seen[id] {
@@ -317,6 +319,9 @@ func (c *Client) Complete(ctx context.Context, req CompleteRequest) (string, err
 				continue
 			}
 			break
+		}
+		if c.o.Log != nil && pi+1 < len(providers) {
+			c.o.Log.Warn("llm: provider failed, failing over", "from", prov.ID, "to", providers[pi+1].ID)
 		}
 	}
 	if lastErr != nil {

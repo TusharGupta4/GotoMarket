@@ -174,6 +174,10 @@ func RegisterAll(r *httpx.Router, d Deps) {
 	RegisterCopilot(r, d)
 	RegisterPersonIntel(r, d)
 	RegisterCollect(r, d)
+	RegisterSearchProfiles(r, d)
+	RegisterBusinessDocuments(r, d) // before workspace-profiles/{id} so "business" is not an id
+	RegisterWorkspaceProfiles(r, d)
+	RegisterInvestorImport(r, d)
 	RegisterJobs(r, d)
 	RegisterLeadUtils(r, d)
 	RegisterSourceSettings(r, d)

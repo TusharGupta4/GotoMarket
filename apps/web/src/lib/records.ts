@@ -8,6 +8,7 @@ export interface SharedRecord {
   company_id: string | null
   person_id: string | null
   employment_id: number | null
+  lead_id?: number | null
   fields: Record<string, unknown>
   field_owners?: Record<string, { source: string; updated_at: string }>
   company?: Record<string, unknown>
@@ -126,6 +127,10 @@ export function validateSharedRecord(
   const invalid =
     (data.company != null && !object(data.company)) ||
     (data.company_id != null && typeof data.company_id !== "string") ||
+    (data.lead_id != null &&
+      (typeof data.lead_id !== "number" ||
+        !Number.isSafeInteger(data.lead_id) ||
+        data.lead_id < 1)) ||
     (data.employments != null &&
       (!Array.isArray(data.employments) ||
         !data.employments.every(

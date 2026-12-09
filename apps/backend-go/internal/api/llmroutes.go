@@ -6,10 +6,12 @@ import (
 	"net/http"
 	"sync"
 
+	"github.com/debpalash/OpenGTM/apps/backend-go/internal/companyintel"
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/config"
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/egress"
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/httpx"
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/identity"
+	"github.com/debpalash/OpenGTM/apps/backend-go/internal/leadweb"
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/llm"
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/nlcolumn"
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/secrets"
@@ -22,10 +24,13 @@ type chatSource interface {
 	ActiveChatProvider(ctx context.Context) llm.ChatProvider
 }
 
-// llmBundle is the LLM surface of one request: ordered JSON extraction and the chat provider chain.
+// llmBundle is the LLM surface of one request: ordered JSON extraction, company intelligence JSON extraction,
+// the chat provider chain, and usage accounting.
 type llmBundle struct {
 	Extract nlcolumn.LLM
+	Intel   companyintel.JSONExtractor
 	Chat    chatSource
+	Usage   llm.UsageRecorder
 }
 
 // llmRoutes holds the four LLM-backed routes (plan 15 WP-LLMROUTES): POST /api/campaigns/generate, POST
@@ -59,6 +64,12 @@ type llmRoutes struct {
 	// terminal SSE error step; see leadenrich.go.
 	providerLookup providerLookup // WP-PROVIDERS: ddg_email_provider and website_scraper by registry name
 	searcher       Searcher       // WP-WEB: web search (find_phone, the find_address fallback)
+
+	// Company intelligence dependencies and per-lead in-flight deduplication.
+	intelStore    companyintel.Store
+	intelFetcher  *leadweb.Fetcher
+	intelMu       sync.Mutex
+	intelInflight map[string]*intelFlight
 }
 
 // RegisterLLMRoutes registers the four LLM-backed routes behind GO_LLM_ROUTES_ENABLED (default off; the routes then
@@ -91,7 +102,18 @@ func newLLMRoutes(d Deps) *llmRoutes {
 	}
 	h := &llmRoutes{d: d, log: d.Log, httpc: egress.NewOperatorClient(d.EgressAllowHosts),
 		userHTTP: egress.NewClientForEnv(appEnv, d.EgressAllowHosts), appEnv: appEnv, allowHost: d.EgressAllowHosts, nominatimURL: "https://nominatim.openstreetmap.org/search",
-		providerLookup: registryProviders{}, store: pgLeadStore{pool: d.Pool}}
+		providerLookup: registryProviders{}, store: pgLeadStore{pool: d.Pool},
+		intelInflight: map[string]*intelFlight{}}
+	if d.Pool != nil {
+		h.intelStore = companyintel.NewPGStore(d.Pool)
+	}
+	if w := d.leadweb(); w != nil && w.Fetch != nil {
+		h.intelFetcher = w.Fetch
+	} else {
+		f := leadweb.NewFetcher(nil, nil, nil, appEnv, d.EgressAllowHosts)
+		f.SetRawHTTP(h.userHTTP)
+		h.intelFetcher = f
+	}
 	if h.log == nil {
 		h.log = slog.Default()
 	}
@@ -112,6 +134,8 @@ func (h *llmRoutes) register(r *httpx.Router) {
 	r.Handle("GET /api/workbooks/meta/provider-accuracy", http.HandlerFunc(h.providerAccuracy), authn, workspace)
 	// The 30/minute limit is applied inside leadEnrich, after path validation (slowapi order).
 	r.Handle("POST /api/lead/{lead_id}/enrich", http.HandlerFunc(h.leadEnrich), authn, workspace, writer)
+	r.Handle("GET /api/lead/{lead_id}/intelligence", http.HandlerFunc(h.leadIntelligence), authn, workspace)
+	r.Handle("GET /api/lead/{lead_id}/intelligence-timeline", http.HandlerFunc(h.leadTimeline), authn, workspace)
 }
 
 // llmGenerateRate is the per-workspace budget of /campaigns/generate and /generate-column.
@@ -132,9 +156,10 @@ func (h *llmRoutes) defaultLLM(ctx context.Context, ws string) llmBundle {
 		cfg, _ = config.LLMFrom(func(string) string { return "" })
 	}
 	app := &settings.App{Store: secrets.NewPgStore(h.d.Pool), Env: h.d.Envelope, Secret: h.d.Registry.SecretSet(), Getenv: h.d.getenv()}
-	c := llm.New(llm.Options{Settings: app, HTTP: llm.OperatorClient(h.d.EgressAllowHosts, app), Usage: &llm.PgUsage{Pool: h.d.Pool}, WorkspaceID: ws, Config: cfg,
+	usage := &llm.PgUsage{Pool: h.d.Pool}
+	c := llm.New(llm.Options{Settings: app, HTTP: llm.OperatorClient(h.d.EgressAllowHosts, app), Usage: usage, WorkspaceID: ws, Config: cfg,
 		Registry: h.d.Registry, Log: h.log})
-	return llmBundle{Extract: orderedLLM{c: c}, Chat: c}
+	return llmBundle{Extract: orderedLLM{c: c}, Intel: c, Chat: c, Usage: usage}
 }
 
 func (h *llmRoutes) wsID(r *http.Request) string {

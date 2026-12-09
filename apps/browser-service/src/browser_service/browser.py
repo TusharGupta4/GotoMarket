@@ -27,6 +27,7 @@ DEFAULT_UA = (
 CHROMIUM_ARGS = [
     "--proxy-bypass-list=<-loopback>",  # loopback goes through the proxy too
     "--disable-quic",
+    "--disable-http2",
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
     "--webrtc-ip-handling-policy=disable_non_proxied_udp",
     "--disable-background-networking",

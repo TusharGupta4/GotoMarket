@@ -2,8 +2,8 @@
 -- PostgreSQL database dump
 --
 
--- Dumped from database version 18.6 (Debian 18.6-1.pgdg13+2)
--- Dumped by pg_dump version 18.6 (Debian 18.6-1.pgdg13+2)
+-- Dumped from database version 18.7 (Debian 18.7-1.pgdg13+5)
+-- Dumped by pg_dump version 18.7 (Debian 18.7-1.pgdg13+5)
 
 --
 -- Name: pg_trgm; Type: EXTENSION; Schema: -; Owner: -
@@ -958,6 +958,33 @@ CREATE TABLE public.audiences (
 );
 
 ALTER TABLE ONLY public.audiences FORCE ROW LEVEL SECURITY;
+
+--
+-- Name: business_documents; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.business_documents (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    workspace_id character varying NOT NULL,
+    business_profile_id uuid,
+    product_id text,
+    module_id text,
+    filename text NOT NULL,
+    content_type text DEFAULT ''::text NOT NULL,
+    byte_size bigint NOT NULL,
+    sha256 text NOT NULL,
+    storage_path text NOT NULL,
+    extracted_char_count integer DEFAULT 0 NOT NULL,
+    extraction_status text DEFAULT 'pending'::text NOT NULL,
+    error_message text DEFAULT ''::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT business_documents_byte_size_check CHECK ((byte_size >= 0)),
+    CONSTRAINT business_documents_extracted_char_count_check CHECK ((extracted_char_count >= 0)),
+    CONSTRAINT business_documents_extraction_status_check CHECK ((extraction_status = ANY (ARRAY['pending'::text, 'extracted'::text, 'failed'::text])))
+);
+
+ALTER TABLE ONLY public.business_documents FORCE ROW LEVEL SECURITY;
 
 --
 -- Name: cell_traces; Type: TABLE; Schema: public; Owner: -
@@ -3426,6 +3453,33 @@ CREATE TABLE public.workspace_oidc_identities (
 );
 
 --
+-- Name: workspace_profiles; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.workspace_profiles (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    workspace_id character varying NOT NULL,
+    kind text NOT NULL,
+    name text DEFAULT ''::text NOT NULL,
+    version integer NOT NULL,
+    status text NOT NULL,
+    stale_context boolean DEFAULT false NOT NULL,
+    scope_key text DEFAULT ''::text NOT NULL,
+    product_id text,
+    module_id text,
+    parent_business_version integer,
+    data jsonb DEFAULT '{}'::jsonb NOT NULL,
+    approved_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT workspace_profiles_kind_check CHECK ((kind = ANY (ARRAY['business'::text, 'customer_icp'::text, 'investor_target'::text, 'competitor_target'::text, 'partner_target'::text]))),
+    CONSTRAINT workspace_profiles_status_check CHECK ((status = ANY (ARRAY['draft'::text, 'approved'::text, 'archived'::text]))),
+    CONSTRAINT workspace_profiles_version_check CHECK ((version >= 1))
+);
+
+ALTER TABLE ONLY public.workspace_profiles FORCE ROW LEVEL SECURITY;
+
+--
 -- Name: workspace_scim_group_members; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -3762,6 +3816,13 @@ ALTER TABLE ONLY public.audience_schedules
 
 ALTER TABLE ONLY public.audiences
     ADD CONSTRAINT audiences_pkey PRIMARY KEY (id);
+
+--
+-- Name: business_documents business_documents_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.business_documents
+    ADD CONSTRAINT business_documents_pkey PRIMARY KEY (id);
 
 --
 -- Name: cell_traces cell_traces_pkey; Type: CONSTRAINT; Schema: public; Owner: -
@@ -4569,6 +4630,20 @@ ALTER TABLE ONLY public.workspace_oidc_identities
     ADD CONSTRAINT workspace_oidc_identities_workspace_id_user_id_key UNIQUE (workspace_id, user_id);
 
 --
+-- Name: workspace_profiles workspace_profiles_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workspace_profiles
+    ADD CONSTRAINT workspace_profiles_pkey PRIMARY KEY (id);
+
+--
+-- Name: workspace_profiles workspace_profiles_workspace_id_kind_version_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workspace_profiles
+    ADD CONSTRAINT workspace_profiles_workspace_id_kind_scope_version_key UNIQUE (workspace_id, kind, scope_key, version);
+
+--
 -- Name: workspace_scim_group_members workspace_scim_group_members_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -4761,6 +4836,18 @@ CREATE INDEX ix_audiences_workspace_id ON public.audiences USING btree (workspac
 --
 
 CREATE INDEX ix_audiences_workspace_updated ON public.audiences USING btree (workspace_id, updated_at);
+
+--
+-- Name: ix_business_documents_workspace_created; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_business_documents_workspace_created ON public.business_documents USING btree (workspace_id, created_at DESC);
+
+--
+-- Name: ix_business_documents_workspace_profile; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_business_documents_workspace_profile ON public.business_documents USING btree (workspace_id, business_profile_id);
 
 --
 -- Name: ix_capres_ws_day; Type: INDEX; Schema: public; Owner: -
@@ -5831,6 +5918,16 @@ CREATE INDEX ix_workbook_views_workspace_id ON public.workbook_views USING btree
 CREATE INDEX ix_workbooks_workspace_id ON public.workbooks USING btree (workspace_id);
 
 --
+-- Name: ix_workspace_profiles_workspace_kind_status; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX ix_workspace_profiles_workspace_kind_status ON public.workspace_profiles USING btree (workspace_id, kind, status);
+
+CREATE INDEX ix_workspace_profiles_workspace_kind_scope_status ON public.workspace_profiles USING btree (workspace_id, kind, scope_key, status);
+
+CREATE INDEX ix_workspace_profiles_workspace_product_module ON public.workspace_profiles USING btree (workspace_id, product_id, module_id);
+
+--
 -- Name: outreach_person_enrollment; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -5861,6 +5958,12 @@ CREATE INDEX record_external_subject ON public.record_external_identities USING 
 CREATE INDEX record_observations_subject ON public.record_observations USING btree (workspace_id, record_type, record_id, id DESC);
 
 --
+-- Name: uq_business_documents_workspace_sha; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_business_documents_workspace_sha ON public.business_documents USING btree (workspace_id, sha256);
+
+--
 -- Name: uq_connector_runs_active; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -5883,6 +5986,18 @@ CREATE UNIQUE INDEX uq_leads_ws_company_city ON public.leads USING btree (worksp
 --
 
 CREATE UNIQUE INDEX uq_leads_ws_person ON public.leads USING btree (workspace_id, company, city, person_entity_id) WHERE (person_entity_id IS NOT NULL);
+
+--
+-- Name: uq_workspace_profiles_one_approved; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_workspace_profiles_one_approved ON public.workspace_profiles USING btree (workspace_id, kind, scope_key) WHERE (status = 'approved'::text);
+
+--
+-- Name: uq_workspace_profiles_one_draft; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_workspace_profiles_one_draft ON public.workspace_profiles USING btree (workspace_id, kind, scope_key) WHERE (status = 'draft'::text);
 
 --
 -- Name: workbook_enrichments a_cell_record_scope; Type: TRIGGER; Schema: public; Owner: -
@@ -6226,6 +6341,13 @@ ALTER TABLE ONLY public.audience_membership_events
 
 ALTER TABLE ONLY public.audience_membership_events
     ADD CONSTRAINT audience_membership_events_person_entity_id_fkey FOREIGN KEY (person_entity_id) REFERENCES public.person_entities(id);
+
+--
+-- Name: business_documents business_documents_business_profile_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.business_documents
+    ADD CONSTRAINT business_documents_business_profile_id_fkey FOREIGN KEY (business_profile_id) REFERENCES public.workspace_profiles(id) ON DELETE SET NULL;
 
 --
 -- Name: chat_messages chat_messages_conversation_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
@@ -6609,6 +6731,12 @@ ALTER TABLE public.audience_membership_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.audiences ENABLE ROW LEVEL SECURITY;
 
 --
+-- Name: business_documents; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.business_documents ENABLE ROW LEVEL SECURITY;
+
+--
 -- Name: cell_traces; Type: ROW SECURITY; Schema: public; Owner: -
 --
 
@@ -6987,6 +7115,12 @@ CREATE POLICY workspace_isolation ON public.audience_membership_events USING (((
 CREATE POLICY workspace_isolation ON public.audiences USING (((workspace_id)::text = current_setting('app.workspace_id'::text, true))) WITH CHECK (((workspace_id)::text = current_setting('app.workspace_id'::text, true)));
 
 --
+-- Name: business_documents workspace_isolation; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY workspace_isolation ON public.business_documents USING (((workspace_id)::text = current_setting('app.workspace_id'::text, true))) WITH CHECK (((workspace_id)::text = current_setting('app.workspace_id'::text, true)));
+
+--
 -- Name: cell_traces workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
@@ -7323,6 +7457,12 @@ CREATE POLICY workspace_isolation ON public.workspace_credits USING (((workspace
 CREATE POLICY workspace_isolation ON public.workspace_member_permissions USING (((workspace_id)::text = current_setting('app.workspace_id'::text, true))) WITH CHECK (((workspace_id)::text = current_setting('app.workspace_id'::text, true)));
 
 --
+-- Name: workspace_profiles workspace_isolation; Type: POLICY; Schema: public; Owner: -
+--
+
+CREATE POLICY workspace_isolation ON public.workspace_profiles USING (((workspace_id)::text = current_setting('app.workspace_id'::text, true))) WITH CHECK (((workspace_id)::text = current_setting('app.workspace_id'::text, true)));
+
+--
 -- Name: workspace_scim_group_members workspace_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
@@ -7351,6 +7491,12 @@ CREATE POLICY workspace_isolation ON public.workspace_settings USING (((workspac
 --
 
 ALTER TABLE public.workspace_member_permissions ENABLE ROW LEVEL SECURITY;
+
+--
+-- Name: workspace_profiles; Type: ROW SECURITY; Schema: public; Owner: -
+--
+
+ALTER TABLE public.workspace_profiles ENABLE ROW LEVEL SECURITY;
 
 --
 -- Name: workspace_scim_group_members; Type: ROW SECURITY; Schema: public; Owner: -

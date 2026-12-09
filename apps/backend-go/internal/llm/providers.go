@@ -46,7 +46,7 @@ type providerSpec struct {
 // anthropic it only runs when explicitly chosen.
 var ProviderOrder = []string{
 	"cerebras", "groq", "sambanova", "nvidia",
-	"mistral", "openrouter", "github_models", "siliconflow",
+	"mistral", "google_ai", "openrouter", "github_models", "siliconflow",
 	"anthropic",
 }
 
@@ -78,6 +78,8 @@ const CustomOpenAIID = "custom_openai"
 const (
 	// AnthropicID is the provider id handled by the native Messages API.
 	AnthropicID = "anthropic"
+	// OpenRouterID is the OpenRouter OpenAI-compatible router provider id.
+	OpenRouterID = "openrouter"
 	// AnthropicDefaultModel is used when ANTHROPIC_MODEL is unset.
 	AnthropicDefaultModel = "claude-opus-4-8"
 	anthropicDefaultURL   = "https://api.anthropic.com"
@@ -91,7 +93,8 @@ var providerSpecs = map[string]providerSpec{
 	"sambanova":     {"sambanova", "SAMBANOVA_API_KEY", "SAMBANOVA_BASE_URL", "SAMBANOVA_MODEL", "https://api.sambanova.ai/v1", "Meta-Llama-3.3-70B-Instruct", "max_tokens", false},
 	"nvidia":        {"nvidia", "NVIDIA_API_KEY", "NVIDIA_BASE_URL", "NVIDIA_MODEL", "https://integrate.api.nvidia.com/v1", "meta/llama-3.3-70b-instruct", "max_tokens", false},
 	"mistral":       {"mistral", "MISTRAL_API_KEY", "MISTRAL_BASE_URL", "MISTRAL_MODEL", "https://api.mistral.ai/v1", "mistral-small-latest", "max_tokens", false},
-	"openrouter":    {"openrouter", "OPENROUTER_API_KEY", "OPENROUTER_BASE_URL", "OPENROUTER_MODEL", "https://openrouter.ai/api/v1", "meta-llama/llama-3.3-70b-instruct:free", "max_tokens", false},
+	"google_ai":     {"google_ai", "GOOGLE_AI_API_KEY", "GOOGLE_AI_BASE_URL", "GOOGLE_AI_MODEL", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash", "max_tokens", false},
+	"openrouter":    {OpenRouterID, "OPENROUTER_API_KEY", "OPENROUTER_BASE_URL", "OPENROUTER_MODEL", "https://openrouter.ai/api/v1", "meta-llama/llama-3.3-70b-instruct:free", "max_tokens", false},
 	"github_models": {"github_models", "GITHUB_MODELS_API_KEY", "GITHUB_MODELS_BASE_URL", "GITHUB_MODELS_MODEL", "https://models.inference.ai.azure.com", "gpt-4o", "max_tokens", false},
 	"siliconflow":   {"siliconflow", "SILICONFLOW_API_KEY", "SILICONFLOW_BASE_URL", "SILICONFLOW_MODEL", "https://api.siliconflow.cn/v1", "Qwen/Qwen3-8B", "max_tokens", false},
 	// openai is the paid first-party OpenAI API. It is deliberately NOT in

@@ -62,6 +62,117 @@ interface JobLead {
   source: string
   source_url: string
   city: string
+  qualification_state?: string
+  field_provenance?: string | Record<string, unknown>
+}
+
+export function getLeadQualificationState(lead: Pick<JobLead, "qualification_state" | "field_provenance">): string {
+  if (typeof lead.qualification_state === "string" && lead.qualification_state.trim() !== "") {
+    return lead.qualification_state.trim()
+  }
+  const raw = lead.field_provenance
+  if (!raw) return ""
+  try {
+    const parsed = typeof raw === "string" ? JSON.parse(raw) : raw
+    const st = (parsed as Record<string, unknown>)?.qualification_state
+    return typeof st === "string" ? st.trim() : ""
+  } catch {
+    return ""
+  }
+}
+
+function leadScoreMeta(lead: Pick<JobLead, "field_provenance">): { confidence: number | null; unknowns: number; contradictions: number } {
+  const raw = lead.field_provenance
+  if (!raw) return { confidence: null, unknowns: 0, contradictions: 0 }
+  try {
+    const parsed = typeof raw === "string" ? JSON.parse(raw) : raw
+    const meta = (parsed as Record<string, unknown>)?.score_meta
+    if (!meta || typeof meta !== "object") return { confidence: null, unknowns: 0, contradictions: 0 }
+    const m = meta as Record<string, unknown>
+    const conf = typeof m.confidence === "number" ? m.confidence : null
+    const unknowns = Array.isArray(m.unknown_factors) ? m.unknown_factors.length : 0
+    const contradictions = Array.isArray(m.contradictions) ? m.contradictions.length : 0
+    return { confidence: conf, unknowns, contradictions }
+  } catch {
+    return { confidence: null, unknowns: 0, contradictions: 0 }
+  }
+}
+
+function getLeadOrgClass(lead: Pick<JobLead, "field_provenance">): string {
+  const raw = lead.field_provenance
+  if (!raw) return ""
+  try {
+    const parsed = typeof raw === "string" ? JSON.parse(raw) : raw
+    const c = (parsed as Record<string, unknown>)?.org_class
+    return typeof c === "string" ? c.trim() : ""
+  } catch {
+    return ""
+  }
+}
+
+function formatQualLabel(state: string): string {
+  switch (state) {
+    case "qualified":
+      return "Fully qualified"
+    case "partially_qualified":
+      return "Partial"
+    case "discovered":
+      return "Discovered"
+    case "rejected":
+      return "Rejected"
+    default:
+      return state || "—"
+  }
+}
+
+export function formatOrgClassLabel(orgClass: string): string {
+  if (!orgClass) return "—"
+  switch (orgClass) {
+    case "genuine_vc":
+      return "Genuine VC"
+    case "angel_investor":
+      return "Angel investor"
+    case "corporate_vc":
+      return "Corporate VC"
+    case "accelerator":
+      return "Accelerator"
+    case "investment_firm":
+      return "Investment firm"
+    case "investor_directory":
+      return "Investor directory"
+    case "funding_tracker":
+      return "Funding tracker"
+    case "portfolio_company":
+      return "Portfolio company"
+    case "potential_customer":
+      return "Potential customer"
+    case "competitor_vendor":
+      return "Competitor / vendor"
+    case "government_body":
+      return "Government body"
+    case "directory":
+      return "Directory"
+    case "irrelevant":
+      return "Irrelevant"
+    case "unknown":
+      return "Unknown"
+    default:
+      return orgClass.replace(/_/g, " ")
+  }
+}
+
+export function filterLeadsByQualification<T extends Pick<JobLead, "qualification_state" | "field_provenance">>(
+  leads: T[],
+  filter: "all" | "qualified" | "partially_qualified",
+): T[] {
+  const nonRejected = leads.filter(l => getLeadQualificationState(l) !== "rejected")
+  if (filter === "qualified") {
+    return nonRejected.filter(l => getLeadQualificationState(l) === "qualified")
+  }
+  if (filter === "partially_qualified") {
+    return nonRejected.filter(l => getLeadQualificationState(l) === "partially_qualified")
+  }
+  return nonRejected
 }
 
 // ── Constants ────────────────────────────────────────────────────
@@ -285,6 +396,7 @@ export function TaskDetailCard({ jobId, compact = false }: TaskDetailCardProps) 
   const [activity, setActivity] = useState<ActivityEvent[]>([])
   const [, setTick] = useState(0)  // forces a re-render each second for the live elapsed timer
   const [loading, setLoading] = useState(true)
+  const [qualFilter, setQualFilter] = useState<"all" | "qualified" | "partially_qualified">("all")
 
   const fetchData = async () => {
     try {
@@ -437,7 +549,7 @@ export function TaskDetailCard({ jobId, compact = false }: TaskDetailCardProps) 
                 <StatusIcon className={cn("size-3.5", STATUS_COLORS[job.status], isRunning && "animate-spin")} />
                 <span className="text-xs text-muted-foreground capitalize">{job.status}</span>
                 {job.leads_found > 0 && (
-                  <Badge variant="outline" className="text-xs py-0">{job.leads_found} qualified</Badge>
+                  <Badge variant="outline" className="text-xs py-0">{job.leads_found} stored</Badge>
                 )}
                 {duration > 0 && (
                   <span className="text-xs text-muted-foreground">{formatDuration(duration)}</span>
@@ -463,18 +575,40 @@ export function TaskDetailCard({ jobId, compact = false }: TaskDetailCardProps) 
   // ── Full mode (detail page) — compact single-screen layout ────
 
   const sourceStages = (job.stages || []).filter(s =>
-    ["maps", "web", "directories", "linkedin", "job_boards", "review_sites", "registry_sources"].includes(s.stage)
+    ["maps", "web", "directories", "linkedin", "job_boards", "review_sites", "registry_sources", "investor_seed", "sec_edgar"].includes(s.stage)
   )
-  const totalDiscovered = sourceStages.reduce((sum, s) => sum + s.output_count, 0)
+  const rawSourceResults = sourceStages.reduce((sum, s) => sum + s.output_count, 0)
+  const portfolioStage = job.stages?.find(s => s.stage === "portfolio_crawl")
+  const portfolioExtracted = (() => {
+    if (!portfolioStage) return 0
+    try {
+      const raw = portfolioStage.details
+      const parsed = typeof raw === "string" ? JSON.parse(raw) : raw
+      if (typeof parsed?.relationships_extracted === "number") return parsed.relationships_extracted
+    } catch { /* ignore */ }
+    return portfolioStage.output_count ?? 0
+  })()
   const validateStage = job.stages?.find(s => s.stage === "validate")
+  const submittedForValidation = validateStage?.input_count ?? rawSourceResults
   const dedupStage = job.stages?.find(s => s.stage === "dedup")
   const scoreStage = job.stages?.find(s => s.stage === "score")
   const postValidateStage = job.stages?.find(s => s.stage === "post_validate")
   const qualityStage = job.stages?.find(s => s.stage === "quality_gate")
   const storeStage = job.stages?.find(s => s.stage === "store")
   const qualifiedLeads = leads.filter(lead => lead.score_tier !== "unqualified")
-  const unqualifiedLeads = leads.length - qualifiedLeads.length
   const qualifiedCount = qualityStage?.output_count ?? qualifiedLeads.length
+  const qualSummary = (() => {
+    try {
+      const raw = qualityStage?.details
+      const parsed = typeof raw === "string" ? JSON.parse(raw) : raw
+      return parsed?.qualification_summary as Record<string, number> | undefined
+    } catch {
+      return undefined
+    }
+  })()
+  const fullyQualifiedCount = qualSummary ? (qualSummary.qualified ?? 0) : qualifiedCount
+  const partiallyQualifiedCount = qualSummary ? (qualSummary.partially_qualified ?? 0) : 0
+  const filteredLeads = filterLeadsByQualification(leads, qualFilter)
   const legacyQualityMismatch = job.status === "done" && leads.length > 0 && qualifiedCount === 0
 
   const totalStages = (job.stages || []).length || 1
@@ -496,7 +630,7 @@ export function TaskDetailCard({ jobId, compact = false }: TaskDetailCardProps) 
               {(job.intent || "market_search").replace(/_/g, " ")}
             </Badge>
             {job.leads_found > 0 && (
-              <span className="text-xs text-muted-foreground">{job.leads_found} qualified</span>
+              <span className="text-xs text-muted-foreground">{job.leads_found} stored</span>
             )}
             {duration > 0 && (
               <span className="text-xs text-muted-foreground">{formatDuration(duration)}</span>
@@ -565,13 +699,18 @@ export function TaskDetailCard({ jobId, compact = false }: TaskDetailCardProps) 
 
       {/* ── Metrics: inline row ── */}
       <div className="flex items-center gap-2 flex-wrap">
-        <MetricPill icon={Globe} label="Discovered" value={totalDiscovered} />
-        <MetricPill icon={Shield} label="Name pass" value={validateStage?.output_count ?? 0} sub={validateStage?.rejected_count ? `-${validateStage.rejected_count}` : undefined} />
+        <MetricPill icon={Globe} label="Raw source results" value={rawSourceResults} />
+        <MetricPill icon={Layers} label="Submitted for validation" value={submittedForValidation} />
+        <MetricPill icon={Shield} label="Name validated" value={validateStage?.output_count ?? 0} sub={validateStage?.rejected_count ? `-${validateStage.rejected_count}` : undefined} />
         <MetricPill icon={Layers} label="Unique" value={dedupStage?.output_count ?? 0} />
         <MetricPill icon={ShieldCheck} label="Contactable" value={postValidateStage?.output_count ?? 0} />
         <MetricPill icon={Brain} label="Scored" value={scoreStage?.output_count ?? 0} />
-        <MetricPill icon={Shield} label="Qualified" value={qualifiedCount} sub={qualityStage?.rejected_count ? `-${qualityStage.rejected_count}` : unqualifiedLeads ? `-${unqualifiedLeads}` : undefined} />
-        {storeStage && <MetricPill icon={Database} label="Stored" value={storeStage.output_count} />}
+        <MetricPill icon={Database} label="Stored" value={storeStage?.output_count ?? job.leads_found} />
+        <MetricPill icon={Shield} label="Fully qualified" value={fullyQualifiedCount} sub={qualityStage?.rejected_count ? `-${qualityStage.rejected_count}` : undefined} />
+        <MetricPill icon={Shield} label="Partially qualified" value={partiallyQualifiedCount} />
+        {portfolioExtracted > 0 && (
+          <MetricPill icon={Layers} label="Portfolio extracted" value={portfolioExtracted} />
+        )}
         {/* Pipeline progress */}
         <div className="ml-auto flex items-center gap-1.5 text-xs text-muted-foreground">
           <span className="tabular-nums">{completedStages}/{totalStages}</span>
@@ -634,15 +773,24 @@ export function TaskDetailCard({ jobId, compact = false }: TaskDetailCardProps) 
         <>
           <Separator />
           <div>
-            <h3 className="text-xs font-medium mb-1.5 flex items-center gap-1.5 text-muted-foreground">
-              <Users className="size-3" />
-              {unqualifiedLeads > 0 ? "Stored candidates" : "Qualified leads"} ({leads.length})
-            </h3>
+            <div className="flex items-center justify-between gap-2 mb-1.5">
+              <h3 className="text-xs font-medium flex items-center gap-1.5 text-muted-foreground">
+                <Users className="size-3" />
+                Stored leads ({leads.length})
+              </h3>
+              <div className="flex items-center gap-1 text-[11px]">
+                <Button variant={qualFilter === "all" ? "secondary" : "ghost"} size="sm" className="h-5 px-2 text-[11px]" onClick={() => setQualFilter("all")}>All ({leads.length})</Button>
+                <Button variant={qualFilter === "qualified" ? "secondary" : "ghost"} size="sm" className="h-5 px-2 text-[11px]" onClick={() => setQualFilter("qualified")}>Fully qualified ({fullyQualifiedCount})</Button>
+                <Button variant={qualFilter === "partially_qualified" ? "secondary" : "ghost"} size="sm" className="h-5 px-2 text-[11px]" onClick={() => setQualFilter("partially_qualified")}>Partial ({partiallyQualifiedCount})</Button>
+              </div>
+            </div>
             <div className="rounded-md border overflow-hidden">
               <table className="w-full text-xs">
                 <thead className="bg-muted/50">
                   <tr>
                     <th className="text-left px-2 py-1.5 font-medium text-muted-foreground">Company</th>
+                    <th className="text-left px-2 py-1.5 font-medium text-muted-foreground">Class</th>
+                    <th className="text-left px-2 py-1.5 font-medium text-muted-foreground">Qualification</th>
                     <th className="text-left px-2 py-1.5 font-medium text-muted-foreground">Email</th>
                     <th className="text-left px-2 py-1.5 font-medium text-muted-foreground">City</th>
                     <th className="text-left px-2 py-1.5 font-medium text-muted-foreground">Score</th>
@@ -650,20 +798,39 @@ export function TaskDetailCard({ jobId, compact = false }: TaskDetailCardProps) 
                   </tr>
                 </thead>
                 <tbody>
-                  {leads.slice(0, 20).map(lead => (
+                  {filteredLeads.slice(0, 20).map(lead => (
                     <tr
                       key={lead.id}
                       className="border-t border-border/30 hover:bg-muted/30 cursor-pointer transition-colors"
                       onClick={() => navigate(`/leads/${lead.id}`)}
                     >
                       <td className="px-2 py-1 font-medium truncate max-w-[160px]">{lead.company}</td>
+                      <td className="px-2 py-1 text-muted-foreground truncate max-w-[120px]" title={getLeadOrgClass(lead) || undefined}>{formatOrgClassLabel(getLeadOrgClass(lead))}</td>
+                      <td className="px-2 py-1">
+                        <Badge variant="outline" className="text-[10px] py-0 font-normal">
+                          {formatQualLabel(getLeadQualificationState(lead))}
+                        </Badge>
+                      </td>
                       <td className="px-2 py-1 text-muted-foreground truncate max-w-[180px]">{lead.email || "—"}</td>
                       <td className="px-2 py-1 text-muted-foreground">{lead.city || "—"}</td>
                       <td className="px-2 py-1">
                         {lead.score_tier && (
-                          <Badge variant="outline" aria-label={`${lead.score_tier} tier, score ${lead.score}`}>
-                            <TierIcon tier={lead.score_tier} className="size-3" />{lead.score}
-                          </Badge>
+                          <div className="flex items-center gap-1">
+                            <Badge variant="outline" aria-label={`${lead.score_tier} tier, score ${lead.score}`}>
+                              <TierIcon tier={lead.score_tier} className="size-3" />{lead.score}
+                            </Badge>
+                            {(() => {
+                              const meta = leadScoreMeta(lead)
+                              if (meta.confidence == null && meta.unknowns === 0 && meta.contradictions === 0) return null
+                              return (
+                                <span className="text-[10px] text-muted-foreground tabular-nums" title={`Confidence ${meta.confidence != null ? Math.round(meta.confidence * 100) + "%" : "n/a"}; unknowns ${meta.unknowns}; contradictions ${meta.contradictions}`}>
+                                  {meta.confidence != null ? `${Math.round(meta.confidence * 100)}%` : ""}
+                                  {meta.unknowns > 0 ? ` · ${meta.unknowns}unk` : ""}
+                                  {meta.contradictions > 0 ? ` · ${meta.contradictions}ctr` : ""}
+                                </span>
+                              )
+                            })()}
+                          </div>
                         )}
                       </td>
                       <td className="px-2 py-1 text-muted-foreground">{lead.source}</td>
@@ -671,9 +838,9 @@ export function TaskDetailCard({ jobId, compact = false }: TaskDetailCardProps) 
                   ))}
                 </tbody>
               </table>
-              {leads.length > 20 && (
+              {filteredLeads.length > 20 && (
                 <div className="text-center py-1.5 text-xs text-muted-foreground border-t">
-                  +{leads.length - 20} more leads
+                  +{filteredLeads.length - 20} more leads
                 </div>
               )}
             </div>

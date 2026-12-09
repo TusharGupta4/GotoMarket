@@ -41,6 +41,7 @@ type Record struct {
 	CompanyID    *string               `json:"company_id"`
 	PersonID     *string               `json:"person_id"`
 	EmploymentID *int32                `json:"employment_id"`
+	LeadID       *int64                `json:"lead_id,omitempty"`
 	Version      int64                 `json:"version"`
 	UpdatedAt    string                `json:"updated_at,omitempty"`
 	Fields       map[string]any        `json:"fields"`
@@ -333,6 +334,15 @@ func get(ctx context.Context, tx pgx.Tx, ws string, k Kind, id string, details b
 	}
 	if e = decodeJSON(owners, &r.FieldOwners); e != nil {
 		return r, e
+	}
+	if k == Company {
+		var lid pgtype.Int8
+		if e = tx.QueryRow(ctx, `SELECT id FROM leads WHERE workspace_id=$1 AND company_entity_id=$2 ORDER BY (nullif(trim(coalesce(website,'')),'') IS NULL), id DESC LIMIT 1`, ws, id).Scan(&lid); e != nil && !errors.Is(e, pgx.ErrNoRows) {
+			return r, e
+		}
+		if lid.Valid {
+			r.LeadID = &lid.Int64
+		}
 	}
 	if k == Person {
 		if company.Valid {

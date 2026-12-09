@@ -17,7 +17,10 @@ type Browser interface {
 }
 
 // ddgsHost is the backoff key of the keyless (ddgs) search, as legacy.
-const ddgsHost = "ddgs"
+const (
+	ddgsHost  = "ddgs"
+	searxHost = "searx"
+)
 
 // Searcher is the legacy resilient search (leadgen/proxy_client.py
 // _ResilientDDGS): cached, keyless multi-engine ddgs through the browser
@@ -26,7 +29,7 @@ const ddgsHost = "ddgs"
 type Searcher struct {
 	cfg     config.LeadwebSettings
 	browser Browser
-	cache   *Cache
+	cache   ResultCache
 	backoff *Backoff
 	keyed   *KeyedEngines
 	proxies *ProxyManager
@@ -36,8 +39,12 @@ type Searcher struct {
 // SearchOptions are per call. Workspace salts the cache key (legacy tenant
 // salt: a free-form query never leaks across workspaces). Proxy overrides the
 // proxy-manager pick; NoProxy skips the proxy attempt.
+// Offset is the SERP pagination start (0 = first page). Keyed engines that
+// support start/offset honour it; keyless ddgs remains first-page when Offset>0
+// unless a keyed engine answers.
 type SearchOptions struct {
 	MaxResults int // 0 = 10 (ddgs default)
+	Offset     int // 0 = first page
 	Workspace  string
 	Proxy      browserclient.ProxyURL
 	NoProxy    bool
@@ -92,9 +99,15 @@ func (s *Searcher) run(ctx context.Context, method, query string, o SearchOption
 	if n <= 0 {
 		n = 10
 	}
-	key := CacheKey(o.Workspace, method, query, n, s.cfg.SearchBackends)
-	if s.cfg.CacheEnabled {
+	off := o.Offset
+	if off < 0 {
+		off = 0
+	}
+	tel := TelemetryFromContext(ctx)
+	key := CacheKeyOffset(o.Workspace, method, query, n, off, s.cfg.SearchBackends)
+	if s.cfg.CacheEnabled && s.cache != nil {
 		if hits, ok := s.cache.Get(key); ok {
+			tel.RecordCacheHit(hits)
 			return hits
 		}
 	}
@@ -102,36 +115,69 @@ func (s *Searcher) run(ctx context.Context, method, query string, o SearchOption
 	if proxy == "" && !o.NoProxy {
 		proxy = browserclient.ProxyURL(s.proxies.Get(ctx, ""))
 	}
-	if !s.backoff.Blocked(ddgsHost) {
-		for _, attempt := range s.attempts(proxy) {
-			hits, failed, block := s.ddgs(ctx, method, query, n, attempt)
-			if len(hits) > 0 {
-				if attempt != "" {
-					s.proxies.Report(ctx, string(attempt), true)
+	// Keyless ddgs has no reliable offset; skip it when paging past the first page
+	// and go straight to keyed engines that support start/offset.
+	if off == 0 {
+		if s.backoff.Blocked(ddgsHost) {
+			tel.RecordBackoffSkip("ddgs")
+		} else {
+			for _, attempt := range s.attempts(proxy) {
+				tel.RecordRequest("ddgs")
+				hits, failed, block := s.ddgs(ctx, method, query, n, attempt)
+				if len(hits) > 0 {
+					tel.RecordResults("ddgs", hits)
+					if attempt != "" {
+						s.proxies.Report(ctx, string(attempt), true)
+					}
+					s.backoff.RecordSuccess(ddgsHost)
+					if s.cfg.CacheEnabled && s.cache != nil {
+						s.cache.Put(key, hits, false)
+					}
+					return hits
 				}
-				s.backoff.RecordSuccess(ddgsHost)
-				if s.cfg.CacheEnabled {
+				if failed {
+					tel.RecordError("ddgs", errors.Is(ctx.Err(), context.DeadlineExceeded))
+					s.backoff.Record(ddgsHost, block)
+					if attempt != "" {
+						s.proxies.Report(ctx, string(attempt), false)
+					}
+				}
+			}
+		}
+	}
+	if method == "text" && off == 0 && s.searx != nil && s.searx.Configured() {
+		if s.backoff != nil && s.backoff.Blocked(searxHost) {
+			tel.RecordBackoffSkip("searxng")
+		} else {
+			tel.RecordRequest("searxng")
+			hits, failed := s.searx.SearchWithStatus(ctx, query, n)
+			if len(hits) > 0 {
+				tel.RecordResults("searxng", hits)
+				if s.backoff != nil {
+					s.backoff.RecordSuccess(searxHost)
+				}
+				if s.cfg.CacheEnabled && s.cache != nil {
 					s.cache.Put(key, hits, false)
 				}
 				return hits
 			}
 			if failed {
-				s.backoff.Record(ddgsHost, block)
-				if attempt != "" {
-					s.proxies.Report(ctx, string(attempt), false)
+				tel.RecordError("searxng", errors.Is(ctx.Err(), context.DeadlineExceeded))
+				if s.backoff != nil {
+					s.backoff.Record(searxHost, true)
 				}
 			}
 		}
 	}
 	if method == "text" && s.keyed != nil {
-		if hits := s.keyed.Search(ctx, query, n); len(hits) > 0 {
-			if s.cfg.CacheEnabled {
+		if hits := s.keyed.SearchOffset(ctx, query, n, off); len(hits) > 0 {
+			if s.cfg.CacheEnabled && s.cache != nil {
 				s.cache.Put(key, hits, false)
 			}
 			return hits
 		}
 	}
-	if s.cfg.CacheEnabled {
+	if s.cfg.CacheEnabled && s.cache != nil {
 		s.cache.Put(key, nil, true)
 	}
 	return nil

@@ -10,7 +10,11 @@ import (
 const firecrawlEndpoint = "https://api.firecrawl.dev/v2/search"
 const firecrawlMaxBody = 2 << 20
 
-func firecrawlSearch(ctx context.Context, e *KeyedEngines, query string, n int) []Hit {
+func firecrawlSearch(ctx context.Context, e *KeyedEngines, query string, n, offset int) []Hit {
+	// Firecrawl v2 has no start/offset; skip when paging past the first page.
+	if offset > 0 {
+		return nil
+	}
 	// The v2 API permits 1..100 results and at most 500 query characters.
 	if n <= 0 || strings.TrimSpace(query) == "" || !utf8.ValidString(query) || utf8.RuneCountInString(query) > 500 {
 		return nil

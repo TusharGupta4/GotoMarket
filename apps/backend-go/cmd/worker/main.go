@@ -212,6 +212,12 @@ func jobLimit(cfg config.Config, jobType string) time.Duration {
 	if d, ok := leadgenLimit(jobType); ok {
 		return d
 	}
+	if d, ok := collectLimit(jobType); ok {
+		return d
+	}
+	if d, ok := postintelLimit(jobType); ok {
+		return d
+	}
 	switch jobType {
 	case ambitionimport.JobType:
 		return ambitionimport.JobTimeout
@@ -481,6 +487,9 @@ func buildRunner(cfg config.Config, pool *pgxpool.Pool, log *slog.Logger) (runne
 		handlers[typ] = h
 	}
 	for typ, h := range collectHandlers(pool, log, collectOpts{deps: cd, why: errText(cerr)}) {
+		handlers[typ] = h
+	}
+	for typ, h := range postintelHandlers(cfg, pool, log, sh) {
 		handlers[typ] = h
 	}
 	for typ, h := range sourcewbHandlers(pool, log, prog, emitter, sh.local, sourcewbOpts{collectDeps: cd}) {

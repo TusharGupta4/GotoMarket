@@ -8,11 +8,12 @@ import {
   fetchLeads, fetchStats, fetchFilters, fetchJobs,
   fetchSystemStats, fetchWorkspaces, submitCollect,
   updateStatus, updateLead, deleteLead, addLead, fetchLead, fetchLeadTimeline,
+  fetchLeadIntelligence, fetchLeadIntelligenceTimeline, enrichLead, type CompanyIntelligence,
   fetchConversations, fetchConversationMessages,
   fetchAnalyticsOverview, fetchAnalyticsPipeline,
   fetchAnalyticsCollection, fetchAnalyticsEnrichment, fetchAnalyticsLLM,
   COLLECTION_CLARIFICATION_EVENT,
-  type Lead, type Job, type CollectionIntent,
+  type Lead, type Job, type CollectionIntent, type SearchProfileConfig,
   fetchAudiences, createAudience, deleteAudience,
   fetchAudienceMembers, fetchAudienceEvents, refreshAudience, updateAudience,
   fetchAudienceDestinations, fetchDestinationTypes, createAudienceDestination, syncAudienceDestination, retryAudienceDestinationRun, cancelAudienceDestinationRun,
@@ -37,6 +38,44 @@ export function useLead(id: number) {
   })
 }
 
+export function useLeadIntelligence(id: number) {
+  return useQuery({
+    queryKey: queryKeys.leads.intelligence(id),
+    queryFn: () => fetchLeadIntelligence(id),
+    enabled: !!id,
+  })
+}
+
+/**
+ * Runs company intelligence analysis for a lead (POST enrich?action=company_intelligence) and puts the
+ * streamed `result` payload into the intelligence query cache. The server coalesces concurrent runs for
+ * the same lead, and this mutation is disabled while pending, so a double click does not start two runs.
+ */
+export function useAnalyzeCompany(leadId: number) {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: async (opts: { forceRefresh?: boolean } = {}) => {
+      let payload: CompanyIntelligence | null = null
+      let cached = false
+      let failure = ""
+      await enrichLead(leadId, "company_intelligence", (event) => {
+        if (event.step === "result" && event.payload) {
+          payload = event.payload as CompanyIntelligence
+          cached = event.cached === true
+        } else if (event.step === "error") {
+          failure = String(event.message ?? "Company analysis failed")
+        }
+      }, { forceRefresh: opts.forceRefresh })
+      if (payload) return { payload: payload as CompanyIntelligence, cached, failure }
+      throw new Error(failure || "Company analysis returned no result")
+    },
+    onSuccess: ({ payload }) => {
+      qc.setQueryData(queryKeys.leads.intelligence(leadId), payload)
+      qc.invalidateQueries({ queryKey: queryKeys.leads.detail(leadId) })
+    },
+  })
+}
+
 export function useStats() {
   return useQuery({
     queryKey: queryKeys.stats.all,
@@ -57,6 +96,14 @@ export function useLeadTimeline(id: number) {
   return useQuery({
     queryKey: queryKeys.leads.timeline(id),
     queryFn: () => fetchLeadTimeline(id),
+    enabled: !!id,
+  })
+}
+
+export function useLeadIntelligenceTimeline(id: number) {
+  return useQuery({
+    queryKey: queryKeys.leads.intelligenceTimeline(id),
+    queryFn: () => fetchLeadIntelligenceTimeline(id),
     enabled: !!id,
   })
 }
@@ -276,11 +323,26 @@ export function useAddLead() {
 export function useCollect() {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: ({ query, workspace_id, intent }: {
+    mutationFn: ({ query, workspace_id, intent, profile_id, search_profile, discovery_tier, mode, product_id, module_id, track }: {
       query: string
       workspace_id?: string
       intent?: CollectionIntent
-    }) => submitCollect(query, workspace_id, intent),
+      profile_id?: string
+      search_profile?: SearchProfileConfig
+      discovery_tier?: 1 | 2
+      mode?: "autonomous" | "exploratory"
+      product_id?: string
+      module_id?: string
+      track?: "customer" | "investor"
+    }) => submitCollect(query, workspace_id, intent, {
+      profile_id,
+      search_profile,
+      discovery_tier,
+      mode,
+      product_id,
+      module_id,
+      track,
+    }),
     onSuccess: (result) => {
       if (!result.ok && result.clarification_required) {
         window.dispatchEvent(new CustomEvent(COLLECTION_CLARIFICATION_EVENT, {

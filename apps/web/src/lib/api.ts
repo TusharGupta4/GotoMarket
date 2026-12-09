@@ -48,6 +48,7 @@ export interface Lead {
   yupcha_value_prop: string
   company_need: string
   notes: string
+  field_provenance?: string
   created_at: string
   updated_at: string
   last_enriched_at: string
@@ -492,14 +493,185 @@ export async function addLead(data: Partial<Lead>): Promise<{ ok: boolean; id: n
   return res.json()
 }
 
-export type EnrichAction = "web_research" | "find_emails" | "scrape_website" | "find_phone" | "find_address"
+export type EnrichAction = "web_research" | "find_emails" | "scrape_website" | "find_phone" | "find_address" | "company_intelligence"
+
+// ── Company intelligence ────────────────────────────────────────
+// Every claim is first-party (the company's own website). `independently_verified` is reserved for
+// third-party registries and is never produced from website content.
+export type IntelValidationStatus =
+  | "verified_structured_data"
+  | "verified_grounded"
+  | "unverified_inferred"
+  | "independently_verified"
+
+export type IntelEvidenceType =
+  | "first_party_structured_metadata"
+  | "first_party_page_text_citation"
+  | "ai_inference"
+  | "external_verified_source"
+
+export interface IntelFact {
+  value: string
+  details?: string
+  category?: string
+  source_url: string
+  quote?: string
+  evidence_type: IntelEvidenceType
+  confidence: number
+  validation_status: IntelValidationStatus
+  extractor: string
+  fetched_at?: string
+  page_truncated?: boolean
+}
+
+export interface IntelFields {
+  company_overview: IntelFact[] | null
+  business_model: IntelFact[] | null
+  products: IntelFact[] | null
+  services: IntelFact[] | null
+  target_industries: IntelFact[] | null
+  customer_segments: IntelFact[] | null
+  integrations_and_partners: IntelFact[] | null
+  customers_and_partnerships: IntelFact[] | null
+  case_studies: IntelFact[] | null
+  certifications_and_compliance: IntelFact[] | null
+}
+
+export type IntelFieldKey = keyof IntelFields
+
+export type IntelStatus =
+  | "not_analyzed"
+  | "complete"
+  | "partial_truncated"
+  | "robots_blocked"
+  | "no_pages"
+  | "llm_error_structured_only"
+
+export interface InvestorIntelligence {
+  schema_version: number
+  status: IntelStatus | string
+  website?: string
+  fund_name?: string
+  extracted_at?: string
+  cached?: boolean
+  investment_thesis: IntelFact[]
+  preferred_sectors: IntelFact[]
+  funding_stages: IntelFact[]
+  geography: IntelFact[]
+  portfolio_companies: IntelFact[]
+  check_size: IntelFact[]
+  team_roles: IntelFact[]
+  source_urls: string[]
+  confidence: number
+  unverified: IntelFact[]
+  missing_fields: string[]
+  discovery: {
+    seed_url?: string
+    robots_outcome?: string
+    pages_analyzed: string[] | null
+    crawl_truncated?: boolean
+    bundle_truncated?: boolean
+    truncation_reasons?: string[]
+  }
+}
+
+export interface CompanyIntelligence {
+  lead_id: number
+  track?: "customer" | "investor" | string
+  company_entity_id?: string
+  website?: string
+  company_name?: string
+  schema_version: number
+  status: IntelStatus | string
+  cached: boolean
+  extracted_at?: string
+  discovery: {
+    seed_url?: string
+    robots_outcome?: string
+    pages_analyzed: string[] | null
+    crawl_truncated?: boolean
+    bundle_truncated?: boolean
+    truncation_reasons?: string[]
+  }
+  verified: IntelFields
+  unverified: IntelFields
+  supplementary?: { capabilities?: IntelFact[] | null; awards?: IntelFact[] | null }
+  investor_intelligence?: InvestorIntelligence
+  errors?: string[]
+}
+
+export interface IntelligenceTimelineSignal {
+  id: number
+  signal_type?: string
+  title?: string
+  description?: string
+  source?: string
+  source_url?: string
+  weight?: number
+  created_at?: number
+  meta?: {
+    signal_type?: string
+    confidence?: number
+    fresh_weight?: number
+    intent_affect?: boolean
+    source?: string
+    source_url?: string
+  }
+}
+
+export interface ProductFitAssessment {
+  schema_version?: number
+  status?: string
+  score?: number | null
+  evidence_status?: string
+  why_relevant?: string
+  unknown_factors?: string[]
+  assessed_at?: string
+}
+
+export interface ThesisAlignmentAssessment {
+  schema_version?: number
+  status?: string
+  thesis_alignment?: number | null
+  stage_alignment?: number | null
+  geography_alignment?: number | null
+  evidence_status?: string
+  why_relevant?: string
+  unknown_factors?: string[]
+  assessed_at?: string
+}
+
+export interface LeadIntelligenceTimeline {
+  lead_id: number
+  company?: string
+  website?: string
+  company_intelligence?: CompanyIntelligence
+  investor_intelligence?: Record<string, unknown>
+  product_fit?: ProductFitAssessment
+  thesis_alignment?: ThesisAlignmentAssessment
+  signals: IntelligenceTimelineSignal[]
+}
+
+export async function fetchLeadIntelligence(id: number): Promise<CompanyIntelligence> {
+  const res = await fetch(`${API_BASE}/api/lead/${id}/intelligence`)
+  if (!res.ok) throw new Error(`Could not load company intelligence (${res.status})`)
+  return res.json()
+}
+
+export async function fetchLeadIntelligenceTimeline(id: number): Promise<LeadIntelligenceTimeline> {
+  const res = await fetch(`${API_BASE}/api/lead/${id}/intelligence-timeline`)
+  if (!res.ok) throw new Error(`Could not load intelligence timeline (${res.status})`)
+  return res.json()
+}
 
 export async function enrichLead(
   id: number,
   action: EnrichAction,
   onEvent: (event: Record<string, unknown>) => void,
+  opts: { forceRefresh?: boolean } = {},
 ): Promise<void> {
-  const res = await fetch(`${API_BASE}/api/lead/${id}/enrich?action=${action}`, {
+  const qs = opts.forceRefresh ? `action=${action}&force_refresh=true` : `action=${action}`
+  const res = await fetch(`${API_BASE}/api/lead/${id}/enrich?${qs}`, {
     method: "POST",
   })
   if (!res.ok || !res.body) throw new Error(`Enrich failed: ${res.status}`)
@@ -572,15 +744,71 @@ export type CollectionResponse = CollectionQueued | CollectionClarification
 export const COLLECTION_CLARIFICATION_EVENT = "opengtm:collection-clarification"
 export const CHAT_DRAFT_EVENT = "opengtm:chat-draft"
 
+export interface SearchProfileConfig {
+  profile_id?: string
+  objective?: "customers" | "investors" | "partners" | "both" | "multiple"
+  business_idea?: string
+  target_types?: string[]
+  target_entity_kind?: string
+  target_industries?: string[]
+  decision_maker_titles?: string[]
+  investment_stage?: string[]
+  required_fields?: string[]
+  geography?: { cities?: string[]; countries?: string[]; region?: string; strict?: boolean }
+  icp_criteria?: { description?: string; keywords?: string[]; entity_mode?: string }
+  exclusion_rules?: { excluded_keywords?: string[]; excluded_domains?: string[]; exclude_directories?: boolean; exclude_free_webmail?: boolean }
+}
+
+export interface PresetProfileSummary {
+  profile_id: string
+  name: string
+  objective: string
+  target_entity_kind: string
+  description: string
+  default_industries: string[]
+  default_decision_makers: string[]
+}
+
+export async function fetchCollectProfiles(): Promise<PresetProfileSummary[]> {
+  const res = await fetch(`${API_BASE}/api/collect/profiles`)
+  if (!res.ok) return []
+  const data = await res.json().catch(() => ({}))
+  return Array.isArray(data?.profiles) ? data.profiles : []
+}
+
 export async function submitCollect(
   query: string,
   workspace_id?: string,
   intent?: CollectionIntent,
+  profileOpts?: {
+    profile_id?: string
+    search_profile?: SearchProfileConfig
+    discovery_tier?: 1 | 2
+    target_count?: number
+    mode?: "autonomous" | "exploratory"
+    product_id?: string
+    module_id?: string
+    track?: "customer" | "investor"
+  },
 ): Promise<CollectionResponse> {
+  const body: Record<string, unknown> = { workspace_id: workspace_id || "", intent }
+  if (profileOpts?.mode === "autonomous") {
+    body.mode = "autonomous"
+    if (query.trim()) body.query = query
+  } else {
+    body.query = query
+  }
+  if (profileOpts?.profile_id) body.profile_id = profileOpts.profile_id
+  if (profileOpts?.search_profile) body.search_profile = profileOpts.search_profile
+  if (profileOpts?.discovery_tier) body.discovery_tier = profileOpts.discovery_tier
+  if (profileOpts?.target_count) body.target_count = profileOpts.target_count
+  if (profileOpts?.product_id) body.product_id = profileOpts.product_id
+  if (profileOpts?.module_id) body.module_id = profileOpts.module_id
+  if (profileOpts?.track) body.track = profileOpts.track
   const res = await fetch(`${API_BASE}/api/collect`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ query, workspace_id: workspace_id || "", intent }),
+    body: JSON.stringify(body),
   })
   if (!res.ok) {
     const payload = await res.json().catch(() => ({}))

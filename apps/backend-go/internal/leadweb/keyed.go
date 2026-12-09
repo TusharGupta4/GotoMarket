@@ -32,10 +32,10 @@ func encodeParams(ps []param) string {
 type keyedEngine struct {
 	name       string
 	configured func(*KeyedEngines) bool
-	request    func(e *KeyedEngines, q string, n int) (endpoint string, ps []param, hdr map[string]string)
+	request    func(e *KeyedEngines, q string, n, offset int) (endpoint string, ps []param, hdr map[string]string)
 	parse      func(data map[string]any, n int) []Hit
 	// search handles APIs with a different wire contract from the legacy GET adapters.
-	search func(context.Context, *KeyedEngines, string, int) []Hit
+	search func(context.Context, *KeyedEngines, string, int, int) []Hit
 }
 
 // KeyedEngines is the fallback chain behind keyless search.
@@ -55,9 +55,13 @@ var keyedRegistry = []keyedEngine{
 	{
 		name:       "serpapi",
 		configured: func(e *KeyedEngines) bool { return e.cfg.SerpAPIKey != "" },
-		request: func(e *KeyedEngines, q string, n int) (string, []param, map[string]string) {
-			return "https://serpapi.com/search.json", []param{{"engine", "google"}, {"q", q}, {"num", strconv.Itoa(n)},
-				{"api_key", e.cfg.SerpAPIKey.Reveal()}}, nil
+		request: func(e *KeyedEngines, q string, n, offset int) (string, []param, map[string]string) {
+			ps := []param{{"engine", "google"}, {"q", q}, {"num", strconv.Itoa(n)},
+				{"api_key", e.cfg.SerpAPIKey.Reveal()}}
+			if offset > 0 {
+				ps = append(ps, param{"start", strconv.Itoa(offset)})
+			}
+			return "https://serpapi.com/search.json", ps, nil
 		},
 		parse: func(d map[string]any, n int) []Hit {
 			return pick(jlist(d, "organic_results"), "link", "title", "snippet", n, false)
@@ -66,9 +70,12 @@ var keyedRegistry = []keyedEngine{
 	{
 		name:       "bing",
 		configured: func(e *KeyedEngines) bool { return e.cfg.BingKey != "" },
-		request: func(e *KeyedEngines, q string, n int) (string, []param, map[string]string) {
-			return "https://api.bing.microsoft.com/v7.0/search",
-				[]param{{"q", q}, {"count", strconv.Itoa(n)}, {"responseFilter", "Webpages"}},
+		request: func(e *KeyedEngines, q string, n, offset int) (string, []param, map[string]string) {
+			ps := []param{{"q", q}, {"count", strconv.Itoa(n)}, {"responseFilter", "Webpages"}}
+			if offset > 0 {
+				ps = append(ps, param{"offset", strconv.Itoa(offset)})
+			}
+			return "https://api.bing.microsoft.com/v7.0/search", ps,
 				map[string]string{"Ocp-Apim-Subscription-Key": e.cfg.BingKey.Reveal()}
 		},
 		parse: func(d map[string]any, n int) []Hit {
@@ -78,9 +85,13 @@ var keyedRegistry = []keyedEngine{
 	{
 		name:       "google_cse",
 		configured: func(e *KeyedEngines) bool { return e.cfg.GoogleCSEID != "" && e.cfg.GoogleCSEKey != "" },
-		request: func(e *KeyedEngines, q string, n int) (string, []param, map[string]string) {
-			return "https://www.googleapis.com/customsearch/v1", []param{{"q", q}, {"cx", e.cfg.GoogleCSEID.Reveal()},
-				{"key", e.cfg.GoogleCSEKey.Reveal()}, {"num", strconv.Itoa(min(n, 10))}}, nil
+		request: func(e *KeyedEngines, q string, n, offset int) (string, []param, map[string]string) {
+			ps := []param{{"q", q}, {"cx", e.cfg.GoogleCSEID.Reveal()},
+				{"key", e.cfg.GoogleCSEKey.Reveal()}, {"num", strconv.Itoa(min(n, 10))}}
+			if offset > 0 {
+				ps = append(ps, param{"start", strconv.Itoa(offset + 1)}) // CSE is 1-based
+			}
+			return "https://www.googleapis.com/customsearch/v1", ps, nil
 		},
 		parse: func(d map[string]any, n int) []Hit {
 			return pick(jlist(d, "items"), "link", "title", "snippet", n, false)
@@ -89,8 +100,12 @@ var keyedRegistry = []keyedEngine{
 	{
 		name:       "brave",
 		configured: func(e *KeyedEngines) bool { return e.cfg.BraveKey != "" },
-		request: func(e *KeyedEngines, q string, n int) (string, []param, map[string]string) {
-			return "https://api.search.brave.com/res/v1/web/search", []param{{"q", q}, {"count", strconv.Itoa(min(n, 20))}},
+		request: func(e *KeyedEngines, q string, n, offset int) (string, []param, map[string]string) {
+			ps := []param{{"q", q}, {"count", strconv.Itoa(min(n, 20))}}
+			if offset > 0 {
+				ps = append(ps, param{"offset", strconv.Itoa(offset)})
+			}
+			return "https://api.search.brave.com/res/v1/web/search", ps,
 				map[string]string{"X-Subscription-Token": e.cfg.BraveKey.Reveal(), "Accept": "application/json"}
 		},
 		parse: func(d map[string]any, n int) []Hit {
@@ -100,8 +115,12 @@ var keyedRegistry = []keyedEngine{
 	{
 		name:       "serpingapi",
 		configured: func(e *KeyedEngines) bool { return e.cfg.SerpingAPIKey != "" },
-		request: func(e *KeyedEngines, q string, n int) (string, []param, map[string]string) {
-			return "https://api.serpingapi.com/v1/search", []param{{"q", q}, {"num", strconv.Itoa(min(n, 100))}},
+		request: func(e *KeyedEngines, q string, n, offset int) (string, []param, map[string]string) {
+			ps := []param{{"q", q}, {"num", strconv.Itoa(min(n, 100))}}
+			if offset > 0 {
+				ps = append(ps, param{"start", strconv.Itoa(offset)})
+			}
+			return "https://api.serpingapi.com/v1/search", ps,
 				map[string]string{"X-API-Key": e.cfg.SerpingAPIKey.Reveal()}
 		},
 		parse: func(d map[string]any, n int) []Hit {
@@ -111,8 +130,12 @@ var keyedRegistry = []keyedEngine{
 	{
 		name:       "serply",
 		configured: func(e *KeyedEngines) bool { return e.cfg.SerplyKey != "" },
-		request: func(e *KeyedEngines, q string, n int) (string, []param, map[string]string) {
-			return "https://api.serply.io/v1/search", []param{{"q", q}, {"num", strconv.Itoa(min(n, 10))}},
+		request: func(e *KeyedEngines, q string, n, offset int) (string, []param, map[string]string) {
+			ps := []param{{"q", q}, {"num", strconv.Itoa(min(n, 10))}}
+			if offset > 0 {
+				ps = append(ps, param{"start", strconv.Itoa(offset)})
+			}
+			return "https://api.serply.io/v1/search", ps,
 				map[string]string{"X-Api-Key": e.cfg.SerplyKey.Reveal(), "User-Agent": "OpenGTM"}
 		},
 		parse: func(d map[string]any, n int) []Hit {
@@ -189,14 +212,21 @@ func (e *KeyedEngines) Configured() []string {
 // Search tries each configured engine (skipping one in backoff) and returns
 // the first non-empty result set, or nil.
 func (e *KeyedEngines) Search(ctx context.Context, query string, maxResults int) []Hit {
+	return e.SearchOffset(ctx, query, maxResults, 0)
+}
+
+// SearchOffset is Search with a SERP start offset for engines that support it.
+func (e *KeyedEngines) SearchOffset(ctx context.Context, query string, maxResults, offset int) []Hit {
+	tel := TelemetryFromContext(ctx)
 	for _, name := range e.Configured() {
 		if ctx.Err() != nil {
 			return nil
 		}
 		if e.backoff != nil && e.backoff.Blocked(name) {
+			tel.RecordBackoffSkip(name)
 			continue
 		}
-		if hits := e.run(ctx, name, query, maxResults); len(hits) > 0 {
+		if hits := e.run(ctx, name, query, maxResults, offset); len(hits) > 0 {
 			if e.backoff != nil {
 				e.backoff.RecordSuccess(name)
 			}
@@ -216,35 +246,51 @@ func (e *KeyedEngines) engine(name string) *keyedEngine {
 }
 
 // run is one adapter: [] when unconfigured or on any failure.
-func (e *KeyedEngines) run(ctx context.Context, name, query string, n int) []Hit {
+func (e *KeyedEngines) run(ctx context.Context, name, query string, n, offset int) []Hit {
 	k := e.engine(name)
 	if k == nil || !k.configured(e) {
 		return nil
 	}
+	tel := TelemetryFromContext(ctx)
+	tel.RecordRequest(name)
+	var hits []Hit
 	if k.search != nil {
-		return k.search(ctx, e, query, n)
+		hits = k.search(ctx, e, query, n, offset)
+	} else {
+		endpoint, ps, hdr := k.request(e, query, n, offset)
+		if o := e.Endpoints[name]; o != "" {
+			endpoint = o
+		}
+		data, errKind := e.getJSONStatus(ctx, endpoint+"?"+encodeParams(ps), hdr)
+		if errKind != "" {
+			tel.RecordErrorKind(name, errKind)
+			return nil
+		}
+		if data != nil {
+			hits = k.parse(data, n)
+		}
 	}
-	endpoint, ps, hdr := k.request(e, query, n)
-	if o := e.Endpoints[name]; o != "" {
-		endpoint = o
+	if len(hits) > 0 {
+		tel.RecordResults(name, hits)
 	}
-	data := e.getJSON(ctx, endpoint+"?"+encodeParams(ps), hdr)
-	if data == nil {
-		return nil
-	}
-	return k.parse(data, n)
+	return hits
 }
 
 func (e *KeyedEngines) getJSON(ctx context.Context, u string, hdr map[string]string) map[string]any {
-	timeout := e.cfg.EngineTimeout
-	if timeout <= 0 {
-		timeout = 10 * time.Second
+	data, _ := e.getJSONStatus(ctx, u, hdr)
+	return data
+}
+
+func (e *KeyedEngines) getJSONStatus(ctx context.Context, u string, hdr map[string]string) (data map[string]any, errKind string) {
+	t := e.cfg.EngineTimeout
+	if t <= 0 {
+		t = 10 * time.Second
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	ctx, cancel := context.WithTimeout(ctx, t)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return nil
+		return nil, "request_build_error"
 	}
 	req.Header.Set("Accept", "*/*")
 	for k, v := range hdr {
@@ -252,15 +298,17 @@ func (e *KeyedEngines) getJSON(ctx context.Context, u string, hdr map[string]str
 	}
 	resp, err := e.hc.Do(req)
 	if err != nil {
-		return nil // the error text holds the URL (and the key): never logged
+		if ctx.Err() == context.DeadlineExceeded {
+			return nil, "timeout"
+		}
+		return nil, "transport_error" // the error text holds the URL (and the key): never logged
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil
+		return nil, fmt.Sprintf("http_%d", resp.StatusCode)
 	}
-	var data map[string]any
 	if json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&data) != nil {
-		return nil
+		return nil, "decode_error"
 	}
-	return data
+	return data, ""
 }

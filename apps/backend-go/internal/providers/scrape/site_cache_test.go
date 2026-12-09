@@ -80,7 +80,7 @@ func TestDeepScraperDoesNotRememberACancelledWalk(t *testing.T) {
 	Configure(Deps{})
 	rt := &siteRT{}
 	c := &http.Client{Transport: rt}
-	lead := map[string]any{"website": "https://cancelled.example"}
+	lead := map[string]any{"website": "https://cancelled.acme-site.example"}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if _, err := (deepScraper{}).Enrich(ctx, c, nil, providers.Input{Lead: lead, Field: "email"}); err == nil {

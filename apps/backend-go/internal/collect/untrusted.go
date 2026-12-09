@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"strings"
 	"unicode"
+
+	"github.com/debpalash/OpenGTM/apps/backend-go/internal/searchprofile"
 )
 
 // Scraped pages and what a model extracts from them are untrusted (a page can carry
@@ -57,6 +59,10 @@ func aiField(v any, def string, n int) string {
 // aiLead is the web strategy's lead from ai_extract_company's object (nil when neither the model
 // nor the search title gives a usable company name).
 func aiLead(data map[string]any, name, href, body, city, query string) *Lead {
+	return aiLeadForProfile(data, name, href, body, city, query, nil)
+}
+
+func aiLeadForProfile(data map[string]any, name, href, body, city, query string, p *searchprofile.SearchProfile) *Lead {
 	aiName := ""
 	if s, ok := data["company_name"].(string); ok {
 		aiName = pyStrip(cleanScraped(s, capCompany))
@@ -67,14 +73,27 @@ func aiLead(data map[string]any, name, href, body, city, query string) *Lead {
 	if aiName == "" || runeLen(aiName) < 3 {
 		return nil
 	}
+	defSpec, defTags := query, ""
+	var targetType string
+	if p != nil && !p.IsLegacyDefault {
+		defSpec = p.PrimarySpecialization()
+		defTags = p.IndustryTagsString()
+		targetType = p.TargetRoleLabel()
+	}
+	spec := aiField(data["specialization"], defSpec, capField)
+	if p != nil && !p.IsLegacyDefault && strings.TrimSpace(spec) == strings.TrimSpace(p.RawPrompt) {
+		spec = defSpec
+	}
 	return NewLead(Lead{Company: aiName, Website: href, Email: aiField(data["email"], "", capField),
 		Phone: aiField(data["phone"], "", capField), City: aiField(data["city"], city, capField),
 		State: aiField(data["state"], "", capField), Address: aiField(data["address"], "", capField),
 		Description:    aiField(data["description"], truncRunes(body, 300), capDescription),
-		Specialization: aiField(data["specialization"], query, capField), IndustryTags: aiField(data["industry_tags"], "", capField),
+		Specialization: spec, IndustryTags: aiField(data["industry_tags"], defTags, capField),
 		CompanySize: aiField(data["employee_count"], "", capField), EmployeeCountExact: orInt(data["employee_count_exact"]),
 		FoundedYear: aiField(data["founded_year"], "", capField), Technologies: aiField(data["technologies"], "", capField),
-		ContactPerson: aiField(data["contact_person"], "", capField), Source: "web_search"})
+		FundingStage: aiField(data["funding_stage"], "", capField),
+		ContactPerson: aiField(data["contact_person"], "", capField), Source: "web_search",
+		TargetType: targetType, SearchProfile: p})
 }
 
 // promptQuote is one untrusted value in the score prompt: hidden characters become spaces, double

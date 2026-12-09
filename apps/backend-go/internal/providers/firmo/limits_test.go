@@ -111,30 +111,56 @@ func TestSECLimiterHonoursContext(t *testing.T) {
 	}
 }
 
-// Bodies are capped at 1 MiB (the providers' shared limit); a 2 MiB page is
-// refused with the cap error, never parsed.
+// tech_stack enforces the strict 1 MiB cap; jsonld_firmographics reads a bounded
+// prefix (up to jsonldMaxBody) so multi-MiB HTML homepages do not fail or OOM.
 func TestHTMLBodyCap(t *testing.T) {
-	big := strings.Repeat("a", 2<<20)
+	resetJSONLDMemory()
+	big := strings.Repeat("a", 3<<20)
+	var jsonldRead atomic.Int64
 	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		if strings.HasSuffix(r.URL.Path, "/robots.txt") {
 			return reply(200, "User-agent: *\nAllow: /\n"), nil
 		}
-		return reply(200, big), nil
+		return &http.Response{
+			StatusCode: 200,
+			Header:     http.Header{},
+			Body:       io.NopCloser(&countingReader{r: strings.NewReader(big), n: &jsonldRead}),
+		}, nil
 	})
-	cases := map[string]providers.Input{
-		"jsonld_firmographics": {Lead: map[string]any{"website": "https://acme.com"}},
-		"tech_stack":           {Lead: map[string]any{"website": "https://acme.com"}, Settings: map[string]any{"TECH_STACK_WEBSITE_FETCH_ENABLED": true}},
+	pTS, _ := providers.Get("tech_stack")
+	outTS, err := pTS.Enrich(context.Background(), &http.Client{Transport: rt}, func() (string, error) { return "", nil },
+		providers.Input{Lead: map[string]any{"website": "https://acme.com"}, Settings: map[string]any{"TECH_STACK_WEBSITE_FETCH_ENABLED": true}})
+	if err != nil {
+		t.Fatalf("tech_stack: %v", err)
 	}
-	for name, in := range cases {
-		p, _ := providers.Get(name)
-		out, err := p.Enrich(context.Background(), &http.Client{Transport: rt}, func() (string, error) { return "", nil }, in)
-		if err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
-		if out.Error != "response body exceeds 1048576 bytes" {
-			t.Errorf("%s: error %q", name, out.Error)
-		}
+	if outTS.Error != "response body exceeds 1048576 bytes" {
+		t.Errorf("tech_stack: error %q", outTS.Error)
 	}
+
+	jsonldRead.Store(0)
+	pLD, _ := providers.Get("jsonld_firmographics")
+	outLD, err := pLD.Enrich(context.Background(), &http.Client{Transport: rt}, func() (string, error) { return "", nil },
+		providers.Input{Lead: map[string]any{"website": "https://acme.com"}})
+	if err != nil {
+		t.Fatalf("jsonld_firmographics: %v", err)
+	}
+	if outLD.Error != "no_structured_data" {
+		t.Errorf("jsonld_firmographics: want no_structured_data on 3 MiB empty HTML, got %q", outLD.Error)
+	}
+	if got := jsonldRead.Load(); got > int64(jsonldMaxBody)+1 {
+		t.Errorf("jsonld_firmographics read %d bytes, exceeding bounded cap %d", got, jsonldMaxBody+1)
+	}
+}
+
+type countingReader struct {
+	r io.Reader
+	n *atomic.Int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	k, err := c.r.Read(p)
+	c.n.Add(int64(k))
+	return k, err
 }
 
 // The parsed text is cut to 300 000 characters (jsonld) and 200 000 (tech
@@ -150,6 +176,7 @@ func TestPageTextTruncatedBeforeParse(t *testing.T) {
 		})}
 	}
 	enrich := func(name string, page string, in providers.Input) providers.Output {
+		resetJSONLDMemory()
 		p, _ := providers.Get(name)
 		out, err := p.Enrich(context.Background(), serve(page), func() (string, error) { return "", nil }, in)
 		if err != nil {

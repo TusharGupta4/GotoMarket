@@ -25,6 +25,9 @@ var leadgenJobsPatterns = []string{
 	"GET /api/jobs/{job_id}/stages",
 	"GET /api/system-stats",
 	"POST /api/jobs/{job_id}/cancel",
+	"POST /api/jobs/{job_id}/enrich-batch",
+	"POST /api/jobs/{job_id}/pause",
+	"POST /api/jobs/{job_id}/resume",
 	"POST /api/jobs/{job_id}/retry",
 }
 
@@ -97,8 +100,8 @@ func TestLeadgenRoutePatterns(t *testing.T) {
 			t.Errorf("%s patterns\n got %v\nwant %v", name, got, sorted(c.want))
 		}
 	}
-	if n := len(leadgenCollectPatterns) + len(leadgenJobsPatterns) + len(leadgenUtilPatterns) + len(leadgenSourcePatterns); n != 19 {
-		t.Errorf("plan 14 ports 19 routes, table has %d", n)
+	if n := len(leadgenCollectPatterns) + len(leadgenJobsPatterns) + len(leadgenUtilPatterns) + len(leadgenSourcePatterns); n != 22 {
+		t.Errorf("leadgen route table has %d (expected 22 with Phase 3 pause/resume/enrich-batch)", n)
 	}
 	// Whole group at once: no duplicate pattern panic against the other registered groups.
 	registerLeadgen(httpx.NewRouter(), d)

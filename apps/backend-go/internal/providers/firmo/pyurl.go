@@ -3,7 +3,9 @@ package firmo
 import (
 	"errors"
 	"net/netip"
+	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 
 	"golang.org/x/text/unicode/norm"
@@ -158,17 +160,116 @@ func (u pyURL) hostname() string {
 }
 
 // normalizeWebsiteURL is website_scraper.normalize_website_url.
-func normalizeWebsiteURL(url string) string {
-	if url == "" {
-		return url
+func normalizeWebsiteURL(raw string) string {
+	if raw == "" {
+		return raw
 	}
-	url = providers.PyStrip(url)
-	if !strings.HasPrefix(url, "http") {
-		url = "https://" + url
+	raw = providers.PyStrip(raw)
+	if !strings.HasPrefix(raw, "http") {
+		raw = "https://" + raw
 	}
-	u, err := pySplitURL(url)
+	u, err := pySplitURL(raw)
 	if err != nil {
-		return url
+		return raw
 	}
 	return u.scheme + "://" + u.netloc
+}
+
+var trackingQueryParams = map[string]bool{
+	"fbclid":  true,
+	"gclid":   true,
+	"gbraid":  true,
+	"wbraid":  true,
+	"msclkid": true,
+	"mc_cid":  true,
+	"mc_eid":  true,
+	"igshid":  true,
+}
+
+func isTrackingParam(key string) bool {
+	k := strings.ToLower(key)
+	return strings.HasPrefix(k, "utm_") || trackingQueryParams[k]
+}
+
+// canonicalJSONLDURL canonicalizes a website URL for JSON-LD fetching and
+// caching:
+//   - lowercases scheme and hostname
+//   - strips default ports (:80 for http, :443 for https), preserving custom ports
+//   - preserves meaningful URL paths (collapsing root "/" to "" and trimming
+//     trailing slashes on non-root paths) so companies on shared hosts do not
+//     collide
+//   - preserves unknown meaningful query parameters in deterministic sorted
+//     order (stripping only known analytics/tracking parameters)
+//   - strips fragments
+func canonicalJSONLDURL(raw string) string {
+	s := providers.PyStrip(raw)
+	if s == "" {
+		return ""
+	}
+	low := strings.ToLower(s)
+	if !strings.HasPrefix(low, "http://") && !strings.HasPrefix(low, "https://") {
+		s = "https://" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return normalizeWebsiteURL(raw)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	netloc := host
+	if port != "" {
+		netloc += ":" + port
+	}
+	path := u.EscapedPath()
+	if path == "/" {
+		path = ""
+	} else if len(path) > 1 {
+		path = strings.TrimRight(path, "/")
+	}
+	var query string
+	if u.RawQuery != "" {
+		vals, qerr := url.ParseQuery(u.RawQuery)
+		if qerr == nil {
+			kept := make([]string, 0, len(vals))
+			for k := range vals {
+				if isTrackingParam(k) {
+					continue
+				}
+				kept = append(kept, k)
+			}
+			sort.Strings(kept)
+			if len(kept) > 0 {
+				var qb strings.Builder
+				first := true
+				for _, k := range kept {
+					vs := append([]string(nil), vals[k]...)
+					sort.Strings(vs)
+					for _, v := range vs {
+						if !first {
+							qb.WriteByte('&')
+						}
+						first = false
+						qb.WriteString(url.QueryEscape(k))
+						qb.WriteByte('=')
+						qb.WriteString(url.QueryEscape(v))
+					}
+				}
+				query = qb.String()
+			}
+		} else {
+			query = u.RawQuery
+		}
+	}
+	out := scheme + "://" + netloc + path
+	if query != "" {
+		out += "?" + query
+	}
+	return out
 }

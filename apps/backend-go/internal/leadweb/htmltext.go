@@ -1,8 +1,10 @@
 package leadweb
 
 import (
+	"hash/fnv"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
@@ -21,6 +23,54 @@ func parseHTML(src string) *html.Node {
 // bs4 keeps the strings of these elements in their own string classes, which
 // get_text() leaves out (html.parser builder string_containers).
 var skipTextIn = map[atom.Atom]bool{atom.Script: true, atom.Style: true, atom.Template: true, atom.Rt: true, atom.Rp: true}
+
+// ExtractVisibleText extracts readable page text plus any leading meta
+// description from HTML, omitting scripts, styles, templates, noscript, and SVG.
+func ExtractVisibleText(src string) string {
+	doc := parseHTML(src)
+	var parts []string
+	var metaDesc string
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		switch n.Type {
+		case html.ElementNode:
+			if skipTextIn[n.DataAtom] || n.DataAtom == atom.Noscript || n.DataAtom == atom.Svg {
+				return
+			}
+			if n.DataAtom == atom.Meta {
+				var name, content string
+				for _, a := range n.Attr {
+					switch strings.ToLower(a.Key) {
+					case "name", "property":
+						name = strings.ToLower(a.Val)
+					case "content":
+						content = strings.TrimSpace(a.Val)
+					}
+				}
+				if (name == "description" || name == "og:description") && content != "" && metaDesc == "" {
+					metaDesc = content
+				}
+				return
+			}
+		case html.TextNode:
+			if t := strings.TrimSpace(n.Data); t != "" {
+				parts = append(parts, t)
+			}
+			return
+		case html.CommentNode, html.DoctypeNode:
+			return
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(doc)
+	body := strings.Join(strings.Fields(strings.Join(parts, " ")), " ")
+	if metaDesc != "" {
+		return "Meta description: " + metaDesc + "\n" + body
+	}
+	return body
+}
 
 // getText is BeautifulSoup's tag.get_text(separator=sep): every text string
 // under n in document order, joined with sep; comments and the strings of
@@ -93,12 +143,109 @@ var (
 		`1800[\-\s]?\d{2,3}[\-\s]?\d{4,6}`,
 		`0\d{2,4}[\-\s]?\d{6,8}`,
 	)
-	siteEmailRe     = pyRe(`[\w\.\-\+]+@[\w\.\-]+\.\w{2,}`)
-	siteEmailJunk   = []string{"example.com", "domain.com", "email.com", ".png", ".jpg", ".css", ".js"}
+	siteEmailRe   = pyRe(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,24}`)
+	siteEmailJunk = []string{
+		"example.com", "example.org", "example.net", "domain.com", "email.com", "test.com",
+		"yoursite.com", "yourdomain.com", "company.com", "localhost",
+		".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".css", ".js", ".woff", ".ico",
+		"sentry.io", "wixpress", "webpack",
+	}
+	placeholderLocalParts = map[string]bool{
+		"examplepublickey": true, "your-email": true, "youremail": true,
+		"placeholder": true, "changeme": true, "user": true, "name": true,
+	}
+	hexLikeRe       = regexp.MustCompile(`^[0-9a-f]{24,}$`)
+	alphaTLDRe      = regexp.MustCompile(`^[A-Za-z]{2,24}$`)
+	hostLabelRe     = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?$`)
+	dateLikePhoneRe = regexp.MustCompile(`^(?:19|20)\d{2}[\-\./]?(?:0[1-9]|1[0-2])[\-\./]?(?:0[1-9]|[12]\d|3[01])$`)
+	ipLikePhoneRe   = regexp.MustCompile(`^\d{1,3}(?:\.\d{1,3}){3}$`)
 	telKeep         = pyRe(`[^\d\+\-\s]`)
 	footerAttrRe    = regexp.MustCompile(`(?i)footer|bottom|contact-bar`)
 	sitePagesToScan = []string{"", "/contact", "/contact-us", "/about"}
 )
+
+// IsPlausibleEmail rejects technical identifiers (Sentry DSNs, package versions
+// like pkg@2.3.12, image asset names), malformed addresses, and obvious
+// placeholders while preserving real business and personal contact addresses.
+func IsPlausibleEmail(email string) bool {
+	e := strings.TrimRight(pyStrip(email), ".")
+	if e == "" || len(e) > 254 || strings.ContainsAny(e, " \t\r\n<>\"'\\,;") {
+		return false
+	}
+	low := strings.ToLower(e)
+	if containsAny(low, siteEmailJunk) {
+		return false
+	}
+	at := strings.IndexByte(low, '@')
+	if at <= 0 || at != strings.LastIndexByte(low, '@') || at == len(low)-1 {
+		return false
+	}
+	local, dom := low[:at], low[at+1:]
+	if len(local) > 64 || len(dom) > 253 || strings.HasPrefix(local, ".") || strings.HasSuffix(local, ".") || strings.Contains(local, "..") {
+		return false
+	}
+	if placeholderLocalParts[local] || hexLikeRe.MatchString(local) {
+		return false
+	}
+	if strings.HasPrefix(local, "example") && strings.Contains(dom, "ingest.") {
+		return false
+	}
+	labels := strings.Split(dom, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	tld := labels[len(labels)-1]
+	if !alphaTLDRe.MatchString(tld) {
+		return false
+	}
+	for _, lbl := range labels {
+		if !hostLabelRe.MatchString(lbl) {
+			return false
+		}
+	}
+	return true
+}
+
+// IsPlausiblePhone rejects tracking IDs, Unix timestamps, IP addresses, dates,
+// all-zero/repeating placeholders (e.g. 0000-000000), and sequential dummy
+// numbers while keeping legitimate international and local phone numbers.
+func IsPlausiblePhone(phone string) bool {
+	raw := pyStrip(phone)
+	if raw == "" {
+		return false
+	}
+	if ipLikePhoneRe.MatchString(raw) || dateLikePhoneRe.MatchString(raw) {
+		return false
+	}
+	digits := pyDigits(raw)
+	n := len(digits)
+	if n < 7 || n > 15 {
+		return false
+	}
+	// Reject all-zero, leading-quad-zero (e.g. 0000-000000), or low-entropy
+	// repeating numbers (< 3 distinct digits).
+	if strings.HasPrefix(digits, "0000") || strings.Count(digits, "0") >= n-1 {
+		return false
+	}
+	distinct := map[byte]bool{}
+	for i := 0; i < n; i++ {
+		distinct[digits[i]] = true
+	}
+	if len(distinct) < 3 {
+		return false
+	}
+	// Reject obvious sequential dummy runs.
+	if strings.Contains("01234567890123456789", digits) || strings.Contains("98765432109876543210", digits) {
+		return false
+	}
+	// Bare unformatted 10-digit integers (no +, -, space, parens) starting with
+	// 0 or 1 are overwhelmingly Unix timestamps (1495738492, 1700000000) or
+	// analytics/tracking IDs rather than telephone numbers.
+	if raw == digits && n == 10 && (digits[0] == '0' || digits[0] == '1') {
+		return false
+	}
+	return true
+}
 
 // SocialLinks are the last matching profile link of each kind on the main page.
 type SocialLinks struct {
@@ -121,7 +268,7 @@ func sitePhones(text string) []string {
 	var out []string
 	keep := func(m string) {
 		m = pyStrip(m)
-		if n := runeLen(pyDigits(m)); n >= 7 && n <= 13 {
+		if n := runeLen(pyDigits(m)); n >= 7 && n <= 13 && IsPlausiblePhone(m) {
 			out = append(out, m)
 		}
 	}
@@ -140,7 +287,8 @@ func sitePhones(text string) []string {
 func siteEmails(text string) []string {
 	var out []string
 	for _, e := range siteEmailRe.FindAllString(text, -1) {
-		if !containsAny(strings.ToLower(e), siteEmailJunk) {
+		e = strings.TrimRight(e, ".")
+		if IsPlausibleEmail(e) {
 			out = append(out, e)
 		}
 	}
@@ -152,7 +300,7 @@ func telPhones(n *html.Node) []string {
 	for _, h := range anchorsWithHref(n) {
 		if strings.HasPrefix(h, "tel:") {
 			p := telKeep.ReplaceAllString(pyStrip(strings.ReplaceAll(h, "tel:", "")), "")
-			if p != "" {
+			if p != "" && IsPlausiblePhone(p) {
 				out = append(out, p)
 			}
 		}
@@ -191,7 +339,7 @@ func ScanSite(siteURL string, fetch func(pageURL string) (html string, ok bool))
 			if strings.HasPrefix(h, "mailto:") {
 				e := strings.ReplaceAll(h, "mailto:", "")
 				e = pyStrip(strings.SplitN(e, "?", 2)[0])
-				if e != "" && strings.Contains(e, "@") {
+				if IsPlausibleEmail(e) {
 					res.Emails = append(res.Emails, e)
 				}
 			}
@@ -237,8 +385,12 @@ func socialLinks(doc *html.Node) SocialLinks {
 	for _, h := range anchorsWithHref(doc) {
 		l := strings.ToLower(h)
 		switch {
-		case strings.Contains(l, "linkedin.com/company") || strings.Contains(l, "linkedin.com/in/"):
+		case strings.Contains(l, "linkedin.com/company"):
 			s.LinkedIn = h
+		case strings.Contains(l, "linkedin.com/in/"):
+			if !strings.Contains(strings.ToLower(s.LinkedIn), "linkedin.com/company") {
+				s.LinkedIn = h
+			}
 		case strings.Contains(l, "twitter.com/") || strings.Contains(l, "x.com/"):
 			s.Twitter = h
 		case strings.Contains(l, "facebook.com/"):
@@ -303,4 +455,289 @@ func Links(src, base string) []string {
 		}
 	}
 	return uniq(out)
+}
+
+// ── Blueprint V3 Discovery Foundation: Heading- & link-preserving cleaning ──
+
+const DefaultCleanPageMaxChars = 12_000
+
+// HeadingSection captures one <h1>..<h6> heading extracted from main content.
+type HeadingSection struct {
+	Level int    `json:"level"`
+	Text  string `json:"text"`
+}
+
+// InternalLink represents a normalized, boundary-checked internal link found on a page.
+type InternalLink struct {
+	URL      string       `json:"url"`
+	Anchor   string       `json:"anchor"`
+	Category PageCategory `json:"category"`
+	Priority int          `json:"priority"`
+	HostTier HostTier     `json:"host_tier"`
+}
+
+// CleanedPage holds heading-structured clean text, useful link context,
+// normalized internal links, and a content hash for downstream intelligence.
+type CleanedPage struct {
+	URL           string           `json:"url"`
+	Title         string           `json:"title"`
+	MetaDesc      string           `json:"meta_description"`
+	Headings      []HeadingSection `json:"headings"`
+	CleanText     string           `json:"clean_text"`
+	InternalLinks []InternalLink   `json:"internal_links"`
+	ContentHash   uint64           `json:"content_hash"`
+	Truncated     bool             `json:"truncated"`
+}
+
+var (
+	consentAttrRe   = regexp.MustCompile(`(?i)\b(?:cookie|gdpr|consent|onetrust|cookiebot|cc-banner|cc-window|privacy-banner)\b`)
+	dropHardSubtree = map[atom.Atom]bool{
+		atom.Script: true, atom.Style: true, atom.Template: true,
+		atom.Noscript: true, atom.Iframe: true, atom.Svg: true,
+		atom.Rt: true, atom.Rp: true,
+	}
+	dropChromeSubtree = map[atom.Atom]bool{
+		atom.Nav: true, atom.Footer: true, atom.Header: true,
+	}
+	blockBreakAtoms = map[atom.Atom]bool{
+		atom.P: true, atom.Div: true, atom.Section: true, atom.Article: true,
+		atom.Main: true, atom.Li: true, atom.Tr: true, atom.Br: true,
+		atom.Blockquote: true, atom.Pre: true, atom.Dt: true, atom.Dd: true,
+	}
+)
+
+func headingLevel(a atom.Atom) int {
+	switch a {
+	case atom.H1:
+		return 1
+	case atom.H2:
+		return 2
+	case atom.H3:
+		return 3
+	case atom.H4:
+		return 4
+	case atom.H5:
+		return 5
+	case atom.H6:
+		return 6
+	default:
+		return 0
+	}
+}
+
+func isConsentOverlay(n *html.Node) bool {
+	if n == nil || n.Type != html.ElementNode {
+		return false
+	}
+	// Never drop the whole <html> or <body> if a class happens to mention cookies.
+	if n.DataAtom == atom.Html || n.DataAtom == atom.Body || n.DataAtom == atom.Main {
+		return false
+	}
+	var isDialog bool
+	var hint strings.Builder
+	for _, a := range n.Attr {
+		k := strings.ToLower(a.Key)
+		switch k {
+		case "role":
+			if strings.EqualFold(a.Val, "dialog") || strings.EqualFold(a.Val, "alertdialog") {
+				isDialog = true
+			}
+		case "id", "class", "aria-label":
+			hint.WriteByte(' ')
+			hint.WriteString(a.Val)
+		}
+	}
+	s := hint.String()
+	if s == "" {
+		return false
+	}
+	if isDialog && consentAttrRe.MatchString(s) {
+		return true
+	}
+	// Also match explicit cookie-banner IDs/classes (onetrust, cookiebot, gdpr, cookie-banner).
+	low := strings.ToLower(s)
+	return strings.Contains(low, "onetrust") || strings.Contains(low, "cookiebot") ||
+		strings.Contains(low, "cookie-banner") || strings.Contains(low, "cookie_banner") ||
+		strings.Contains(low, "gdpr-banner") || strings.Contains(low, "consent-banner") ||
+		strings.Contains(low, "cc-banner")
+}
+
+func formatInlineLinkContext(anchor, resolvedURL, seedURL string) string {
+	canon, parsed, ok := NormalizePageURL(resolvedURL)
+	if !ok || IsExcludedCrawlPath(canon) || parsed == nil {
+		return anchor
+	}
+	// Keep link context compact and high-signal: append (/path) for same-org
+	// non-root links or (host/path) for informative external links.
+	tier := ClassifyHostBoundary(canon, seedURL)
+	if tier != HostExcluded {
+		p := parsed.Path
+		if p == "" || p == "/" {
+			return anchor
+		}
+		if strings.Contains(strings.ToLower(anchor), strings.ToLower(p)) {
+			return anchor
+		}
+		return anchor + " (" + p + ")"
+	}
+	// External link: include host + compact path for integration/partner/doc context.
+	target := parsed.Hostname()
+	if parsed.Path != "" && parsed.Path != "/" && len(parsed.Path) <= 48 {
+		target += parsed.Path
+	}
+	if target == "" || strings.Contains(strings.ToLower(anchor), strings.ToLower(target)) {
+		return anchor
+	}
+	return anchor + " (" + target + ")"
+}
+
+// ExtractCleanedPage parses rawHTML once and produces clean, heading-structured
+// page text with inline link context, stripped nav/header/footer/cookie chrome,
+// normalized internal links (including links found in nav/header/footer for
+// discovery), and a 64-bit FNV-1a ContentHash for deduplication.
+func ExtractCleanedPage(rawHTML, pageURL, seedURL string, maxChars int) CleanedPage {
+	if maxChars <= 0 {
+		maxChars = DefaultCleanPageMaxChars
+	}
+	if seedURL == "" {
+		seedURL = pageURL
+	}
+	title, metaDesc := Meta(rawHTML)
+	out := CleanedPage{
+		URL:      pageURL,
+		Title:    title,
+		MetaDesc: metaDesc,
+	}
+	if strings.TrimSpace(rawHTML) == "" {
+		return out
+	}
+	doc := parseHTML(rawHTML)
+
+	// Pass 1: Collect normalized internal links across the full page (including
+	// nav/header/footer so discovery finds /products, /services, /customers, etc.,
+	// while still excluding script/style/consent overlays).
+	linkIdx := map[string]int{}
+	var collectLinks func(*html.Node)
+	collectLinks = func(n *html.Node) {
+		if n.Type == html.ElementNode {
+			if dropHardSubtree[n.DataAtom] || isConsentOverlay(n) {
+				return
+			}
+			if n.DataAtom == atom.A {
+				if href, ok := attr(n, "href"); ok {
+					resolved := urljoin(pageURL, strings.TrimSpace(href))
+					if canon, parsed, valid := NormalizePageURL(resolved); valid {
+						tier := ClassifyHostBoundary(canon, seedURL)
+						if tier != HostExcluded && !IsExcludedCrawlPath(canon) {
+							anchor := cleanWhitespace(getText(n, " "))
+							cat, prio := ClassifyPageURL(parsed, anchor, tier)
+							il := InternalLink{
+								URL:      canon,
+								Anchor:   anchor,
+								Category: cat,
+								Priority: prio,
+								HostTier: tier,
+							}
+							if idx, exists := linkIdx[canon]; exists {
+								prev := out.InternalLinks[idx]
+								if il.Priority > prev.Priority || (il.Priority == prev.Priority && prev.Anchor == "" && il.Anchor != "") {
+									out.InternalLinks[idx] = il
+								}
+							} else {
+								linkIdx[canon] = len(out.InternalLinks)
+								out.InternalLinks = append(out.InternalLinks, il)
+							}
+						}
+					}
+				}
+			}
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			collectLinks(c)
+		}
+	}
+	collectLinks(doc)
+
+	// Pass 2: Extract structured main content preserving <h1>..<h6> hierarchy
+	// and useful inline link context while dropping nav/header/footer/overlays.
+	var lines []string
+	var curLine strings.Builder
+	flushLine := func() {
+		if s := cleanWhitespace(curLine.String()); s != "" {
+			lines = append(lines, s)
+		}
+		curLine.Reset()
+	}
+
+	var walkContent func(*html.Node)
+	walkContent = func(n *html.Node) {
+		switch n.Type {
+		case html.CommentNode, html.DoctypeNode:
+			return
+		case html.TextNode:
+			if t := cleanWhitespace(n.Data); t != "" {
+				if curLine.Len() > 0 {
+					curLine.WriteByte(' ')
+				}
+				curLine.WriteString(t)
+			}
+			return
+		case html.ElementNode:
+			if dropHardSubtree[n.DataAtom] || dropChromeSubtree[n.DataAtom] || n.DataAtom == atom.Head || isConsentOverlay(n) {
+				return
+			}
+			if lvl := headingLevel(n.DataAtom); lvl > 0 {
+				flushLine()
+				if htxt := cleanWhitespace(getText(n, " ")); htxt != "" {
+					out.Headings = append(out.Headings, HeadingSection{Level: lvl, Text: htxt})
+					lines = append(lines, strings.Repeat("#", lvl)+" "+htxt)
+				}
+				return
+			}
+			if n.DataAtom == atom.A {
+				anchor := cleanWhitespace(getText(n, " "))
+				if anchor != "" {
+					if href, ok := attr(n, "href"); ok && strings.TrimSpace(href) != "" {
+						resolved := urljoin(pageURL, strings.TrimSpace(href))
+						anchor = formatInlineLinkContext(anchor, resolved, seedURL)
+					}
+					if curLine.Len() > 0 {
+						curLine.WriteByte(' ')
+					}
+					curLine.WriteString(anchor)
+				}
+				return
+			}
+			isBlock := blockBreakAtoms[n.DataAtom]
+			if isBlock {
+				flushLine()
+			}
+			for c := n.FirstChild; c != nil; c = c.NextSibling {
+				walkContent(c)
+			}
+			if isBlock {
+				flushLine()
+			}
+			return
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walkContent(c)
+		}
+	}
+	walkContent(doc)
+	flushLine()
+
+	clean := strings.Join(lines, "\n")
+	if utf8.RuneCountInString(clean) > maxChars {
+		out.Truncated = true
+		clean = truncRunes(clean, maxChars)
+	}
+	out.CleanText = clean
+
+	if norm := strings.ToLower(cleanWhitespace(clean)); norm != "" {
+		h := fnv.New64a()
+		_, _ = h.Write([]byte(norm))
+		out.ContentHash = h.Sum64()
+	}
+	return out
 }

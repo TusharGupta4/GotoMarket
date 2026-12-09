@@ -18,9 +18,12 @@ const record = {
 }
 test("record identity, versions and nested relationship/source metadata must be usable", () => {
   expect(validateSharedRecord(record, "company", "a")).toEqual(record)
+  expect(validateSharedRecord({ ...record, lead_id: 137 }, "company", "a")).toEqual({ ...record, lead_id: 137 })
   for (const patch of [
     { id: "other" },
     { version: 0 },
+    { lead_id: 0 },
+    { lead_id: "137" },
     { fields: [] },
     { employments: "unexpected" },
     { field_owners: { name: { source: 23 } } },

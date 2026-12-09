@@ -775,7 +775,8 @@ func synthesize(ctx context.Context, d Deps, system string, messages []any, rc *
 	return Result{Value: "", Error: "no_answer", Metadata: meta}, nil
 }
 
-func validCitation(u string, rc *researchCtx) bool {
+// ValidCitation reports whether u is an http/https URL present in fetched.
+func ValidCitation(u string, fetched map[string]bool) bool {
 	if u == "" {
 		return false
 	}
@@ -786,7 +787,21 @@ func validCitation(u string, rc *researchCtx) bool {
 	if scheme != "http" && scheme != "https" {
 		return false
 	}
-	return rc.fetched[u]
+	return fetched[u]
+}
+
+// GroundedQuote returns quote when its whitespace-normalized text appears
+// verbatim in sourceText; otherwise it returns "".
+func GroundedQuote(quote, sourceText string) string {
+	norm := strings.Join(pyFields(quote), " ")
+	if norm != "" && strings.Contains(strings.Join(pyFields(sourceText), " "), norm) {
+		return quote
+	}
+	return ""
+}
+
+func validCitation(u string, rc *researchCtx) bool {
+	return ValidCitation(u, rc.fetched)
 }
 
 // groundedQuote keeps only a verbatim excerpt of the fetched text (whitespace-insensitive).
@@ -795,11 +810,7 @@ func groundedQuote(c map[string]any, u string, rc *researchCtx) string {
 	if v := c["quoted_text"]; manifest.PyTruthy(v) {
 		q = pyStrip(rowtmpl.PyStr(v))
 	}
-	norm := strings.Join(pyFields(q), " ")
-	if norm != "" && strings.Contains(strings.Join(pyFields(rc.fetchedText[u]), " "), norm) {
-		return q
-	}
-	return ""
+	return GroundedQuote(q, rc.fetchedText[u])
 }
 
 // round6 is round(x, 6).

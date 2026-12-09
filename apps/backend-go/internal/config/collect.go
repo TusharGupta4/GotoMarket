@@ -29,6 +29,7 @@ type CollectSettings struct {
 	EmailWaterfallBudget int           // EMAIL_WATERFALL_BUDGET (15)
 	DeliverabilityBudget int           // DELIVERABILITY_BUDGET (20)
 	SourceReliability    bool          // SOURCE_RELIABILITY_RANKING (false)
+	ModernProfiles       bool          // COLLECT_MODERN_PROFILES (true)
 	SearchTimeout        time.Duration // DDG_SEARCH_TIMEOUT seconds (25)
 }
 
@@ -36,7 +37,12 @@ type CollectSettings struct {
 func LoadCollect(get func(string) string) (CollectSettings, error) {
 	get = AllNative(get) // retired flags read as on
 	s := CollectSettings{RegistrySourceCap: 20, DMBudget: 15, EmailWaterfallBudget: 15, DeliverabilityBudget: 20,
-		SearchTimeout: 25 * time.Second}
+		ModernProfiles: true, SearchTimeout: 25 * time.Second}
+	if v, err := boolVar(get, "COLLECT_MODERN_PROFILES", true); err != nil {
+		return s, err
+	} else {
+		s.ModernProfiles = v
+	}
 	for _, f := range []struct {
 		dst *bool
 		key string

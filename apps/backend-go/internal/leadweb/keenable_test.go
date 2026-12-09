@@ -50,7 +50,7 @@ func TestKeenableDisabledByDefaultSendsNoRequest(t *testing.T) {
 			if got := e.Configured(); len(got) != 0 {
 				t.Fatal(got)
 			}
-			if len(e.Search(context.Background(), "q", 5)) != 0 || len(e.run(context.Background(), "keenable", "q", 5)) != 0 {
+			if len(e.Search(context.Background(), "q", 5)) != 0 || len(e.run(context.Background(), "keenable", "q", 5, 0)) != 0 {
 				t.Fatal("hits from a disabled engine")
 			}
 		})

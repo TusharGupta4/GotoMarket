@@ -2,6 +2,8 @@ package leadweb
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +25,10 @@ const (
 	breakerRecovery  = 15 * time.Minute // how long a tripped domain stays blocked
 )
 
+// ErrCircuitBreakerTripped is returned by Acquire when a domain's circuit
+// breaker is open (either already tripped or tripped while waiting).
+var ErrCircuitBreakerTripped = errors.New("leadweb: circuit breaker tripped")
+
 // RateLimiter is the legacy per-domain token bucket with a circuit breaker
 // (leadgen/rate_limiter.py). Process-local, safe for concurrent use.
 type RateLimiter struct {
@@ -37,7 +43,8 @@ type bucket struct {
 	tokens   float64
 	last     time.Time
 	failures int
-	tripped  time.Time // zero = not tripped
+	tripped  time.Time     // zero = not tripped
+	tripCh   chan struct{} // closed when failures trip the breaker so waiting Acquire calls wake at once
 }
 
 // NewRateLimiter returns a limiter with the legacy domain limits.
@@ -116,16 +123,33 @@ func (l *RateLimiter) Wait(domain string) time.Duration {
 	return l.wait(l.bucket(domain))
 }
 
+func (b *bucket) tripSignal() chan struct{} {
+	if b.tripCh == nil {
+		b.tripCh = make(chan struct{})
+	}
+	return b.tripCh
+}
+
 // Acquire blocks until a request to domain is allowed (sleeping at most 5 s
-// at a time, as legacy) or ctx ends.
+// at a time, as legacy), failing immediately if ctx is done or the domain's
+// circuit breaker is tripped (including if another concurrent request trips it
+// while waiting).
 func (l *RateLimiter) Acquire(ctx context.Context, domain string) error {
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		l.mu.Lock()
 		b := l.bucket(domain)
+		if l.tripped(b) {
+			l.mu.Unlock()
+			return fmt.Errorf("%w for %s", ErrCircuitBreakerTripped, domain)
+		}
 		if l.consume(b) {
 			l.mu.Unlock()
 			return nil
 		}
+		tripCh := b.tripSignal()
 		w := min(l.wait(b), 5*time.Second)
 		l.mu.Unlock()
 		if w <= 0 {
@@ -136,6 +160,8 @@ func (l *RateLimiter) Acquire(ctx context.Context, domain string) error {
 		case <-ctx.Done():
 			t.Stop()
 			return ctx.Err()
+		case <-tripCh:
+			t.Stop()
 		case <-t.C:
 		}
 	}
@@ -150,6 +176,10 @@ func (l *RateLimiter) ReportFailure(domain string) {
 	if b.failures >= breakerThreshold {
 		b.tripped = l.now().Add(breakerRecovery)
 		b.failures = 0
+		if b.tripCh != nil {
+			close(b.tripCh)
+			b.tripCh = nil
+		}
 	}
 }
 

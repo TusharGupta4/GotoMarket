@@ -11,8 +11,10 @@ import (
 // htmlMeta is what _MetadataHTMLParser collects: the text of every
 // <script type="application/ld+json"> block and the og:* meta properties.
 type htmlMeta struct {
-	jsonld []string
-	og     map[string]string
+	jsonld         []string
+	og             map[string]string
+	unclosedJSONLD bool
+	unclosedMeta   bool
 }
 
 // rawTextTags are the elements the x/net tokenizer reads as raw text but
@@ -33,6 +35,18 @@ func parseHTMLMeta(text string) htmlMeta {
 		tt := z.Next()
 		switch tt {
 		case html.ErrorToken:
+			if parts != nil {
+				m.unclosedJSONLD = true
+			}
+			// Detect a tag cut mid-markup at EOF (e.g. truncated <meta ... or <script ...).
+			if raw := strings.ToLower(strings.TrimSpace(string(z.Raw()))); strings.HasPrefix(raw, "<") && !strings.Contains(raw, ">") {
+				switch {
+				case strings.HasPrefix(raw, "<meta"):
+					m.unclosedMeta = true
+				case strings.HasPrefix(raw, "<script"):
+					m.unclosedJSONLD = true
+				}
+			}
 			return m
 		case html.TextToken:
 			if parts != nil {

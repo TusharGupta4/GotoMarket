@@ -13,6 +13,7 @@ import (
 
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/leadscore"
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/llm"
+	"github.com/debpalash/OpenGTM/apps/backend-go/internal/searchprofile"
 )
 
 // The LLM stages of the pipeline (ai_stages.py). Prompts are product behaviour: the text is the
@@ -74,7 +75,88 @@ func CleanPageText(src string, maxChars int) string {
 
 const expandSystem = "You are a B2B lead generation expert. Generate search queries that find company websites directly."
 
+func expandPromptForProfile(query string, p *searchprofile.SearchProfile) string {
+	if p != nil && !p.IsLegacyDefault {
+		role := searchprofile.EffectiveTargetRole(p)
+		ind := strings.Join(p.TargetIndustries, ", ")
+		geo := strings.Join(append(append([]string(nil), p.Geography.Cities...), p.Geography.Countries...), ", ")
+		stage := strings.Join(p.InvestmentStage, ", ")
+		ex := strings.Join(p.ExclusionRules.ExcludedKeywords, ", ")
+		focus := or(p.ConciseQuery, query)
+		if strings.EqualFold(strings.TrimSpace(p.DiscoveryMode), "autonomous") &&
+			role == searchprofile.TargetRoleCustomer {
+			tmplHint := strings.Join(p.SourcePreferences.QueryTemplates, " | ")
+			return `Generate exactly 4 web search queries to discover buyer organizations (customers), not software vendors.
+Search objective: customers / institutional buyers
+Concise focus: ` + focus + `
+Approved buyer query templates (prefer variants of these): ` + or(tmplHint, focus) + `
+Target industries/segments: ` + or(ind, "buyer organizations") + `
+Target geography: ` + or(geo, "any relevant region") + `
+
+Rules:
+- Find official websites of real buyer organizations matching the segment/industry/geography
+- Prefer institution/company official sites (about, contact, admissions, campus) — not product vendors
+- Do NOT invent solution/vendor phrasing (ERP, SIS, software company, platform provider, timetable software, SaaS vendor)
+- Do NOT target software marketplaces (G2, Capterra, SoftwareSuggest, Clutch)
+- Exclude: ` + or(ex, "directories, aggregators, listicles, vendor marketplaces") + `
+
+Return JSON: {"queries": ["query1", "query2", "query3", "query4"]}`
+		}
+		if strings.EqualFold(strings.TrimSpace(p.DiscoveryMode), "autonomous") &&
+			role == searchprofile.TargetRoleInvestor {
+			tmplHint := strings.Join(p.SourcePreferences.QueryTemplates, " | ")
+			thesis := strings.TrimSpace(p.BusinessIdea)
+			if thesis == "" {
+				thesis = strings.TrimSpace(p.ValueProposition)
+			}
+			return `Generate exactly 4 web search queries to discover investor organizations (VC funds, angels, accelerators), not startups or portfolio companies.
+Search objective: investors / venture capital
+Concise focus: ` + focus + `
+Approved investor query templates (prefer variants of these): ` + or(tmplHint, focus) + `
+Investment thesis / sectors: ` + or(firstNonBlank(thesis, ind), "relevant investment sectors") + `
+Investment stage: ` + or(stage, "seed OR series A") + `
+Target geography: ` + or(geo, "any relevant region") + `
+
+Rules:
+- Find official websites of real investor funds matching thesis, sector, stage, and geography
+- Prefer fund home/about/portfolio/team pages — not AmbitionBox, Glassdoor, Crunchbase listicles, or funding news
+- Do NOT use customer product/module names as the primary investor search query
+- Do NOT target portfolio companies, startups raising capital, or Form D issuers as if they were funds
+- Exclude: ` + or(ex, "review sites, funding trackers, media listicles, AmbitionBox") + `
+
+Return JSON: {"queries": ["query1", "query2", "query3", "query4"]}`
+		}
+		return `Generate exactly 4 web search queries to discover verified ` + role + ` organizations directly.
+Search objective: ` + p.Objective + `
+Target entity kind: ` + p.TargetEntityKind + `
+Concise focus: ` + focus + `
+Target industries/thesis: ` + or(ind, "relevant organizations") + `
+Target geography: ` + or(geo, "any relevant region") + `
+Investment stage (if investor): ` + or(stage, "N/A") + `
+
+Rules:
+- Each query should find real organization official websites, not listicles, blogs, or comparison aggregators
+- Target organization pages (home, about, contact, portfolio, careers as relevant)
+- Exclude: ` + or(ex, "directories, aggregators, generic articles") + `
+
+Return JSON: {"queries": ["query1", "query2", "query3", "query4"]}`
+	}
+	return expandPrompt(query)
+}
+
 func expandPrompt(query string) string {
+	if IsEducationQuery(query) {
+		return `Generate exactly 4 DuckDuckGo search queries to find real educational institutions for: "` + query + `"
+
+Rules:
+- Each query should find actual official university or college WEBSITES (.ac.in, .edu.in, official portals), not directories or listicles
+- Include the institution type and location from the original query (e.g. "private university", "engineering college", "management institute")
+- Target official institution pages: use keywords like "official website", "autonomous college", "admissions", "campus", "registrar", "contact"
+- Do NOT include commercial keywords like "company", "pvt ltd", "manufacturers", "suppliers", "services"
+- Do NOT include queries for aggregator sites like collegedunia, shiksha, or collegedekho
+
+Return JSON: {"queries": ["query1", "query2", "query3", "query4"]}`
+	}
 	return `Generate exactly 4 DuckDuckGo search queries to find real companies for: "` + query + `"
 
 Rules:
@@ -88,10 +170,15 @@ Return JSON: {"queries": ["query1", "query2", "query3", "query4"]}`
 }
 
 // AIExpandQuery is ai_expand_query: up to four LLM search queries when the answer has at least
-// two, else [query]. Non-string entries are rendered like Python str() would not be needed for:
-// they are kept out (legacy passed them on to the search call, which failed for them).
+// two, else [query].
 func AIExpandQuery(ctx context.Context, c LLM, query string) []string {
-	data := extract(ctx, c, expandPrompt(query), expandSystem, 200)
+	return AIExpandQueryForProfile(ctx, c, query, nil)
+}
+
+// AIExpandQueryForProfile expands search queries according to a SearchProfile while
+// preserving legacy AIExpandQuery behavior when p is nil or IsLegacyDefault.
+func AIExpandQueryForProfile(ctx context.Context, c LLM, query string, p *searchprofile.SearchProfile) []string {
+	data := extract(ctx, c, expandPromptForProfile(query, p), expandSystem, 200)
 	qs, _ := data["queries"].([]any)
 	if len(qs) >= 2 {
 		if len(qs) > 4 {
@@ -102,6 +189,9 @@ func AIExpandQuery(ctx context.Context, c LLM, query string) []string {
 			out = append(out, pyStr(q))
 		}
 		return out
+	}
+	if p != nil && !p.IsLegacyDefault && p.ConciseQuery != "" {
+		return []string{p.ConciseQuery}
 	}
 	return []string{query}
 }
@@ -201,6 +291,15 @@ func or(s, d string) string {
 	return s
 }
 
+func firstNonBlank(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
 func pyBool(b bool) string {
 	if b {
 		return "True"
@@ -221,25 +320,75 @@ func scorePrompt(batch []*Lead) string {
 			promptQuote(or(l.City, "unknown"), 100), promptQuote(or(l.Specialization, "unknown"), 100),
 			promptQuote(or(l.CompanySize, "unknown"), 100), pyBool(l.HasEmail()), pyBool(l.HasPhone()))
 	}
+	icpBlock := icpText()
+	var prof *searchprofile.SearchProfile
+	if len(batch) > 0 && batch[0].SearchProfile != nil && !batch[0].SearchProfile.IsLegacyDefault {
+		prof = batch[0].SearchProfile
+	}
+	isEdu := prof == nil && len(batch) > 0 && IsEducationQuery(batch[0].Specialization)
+	guide := `Scoring guide:
+- 70-100 (Hot): Perfect ICP match — right industry, right city, right size, has contact info
+- 50-69 (Warm): Good match — most criteria met, some gaps
+- 30-49 (Cold): Partial match — related industry or city, missing key data
+- 0-29 (Unqualified): Poor match — wrong industry, no useful data`
+	example := `Return JSON: {"scores": [
+  {"id": 1, "score": 75, "tier": "hot", "reason": "IT staffing in Bangalore, 100+ employees, has email"},
+  {"id": 2, "score": 35, "tier": "cold", "reason": "Related industry but no contact info"}
+]}`
+	if prof != nil {
+		role := searchprofile.EffectiveTargetRole(prof)
+		geo := strings.Join(append(append([]string(nil), prof.Geography.Cities...), prof.Geography.Countries...), ", ")
+		icpBlock = "Objective: Discover and qualify " + role + " organizations\n" +
+			"Business / Product Context: " + or(prof.BusinessIdea, or(prof.ValueProposition, prof.ConciseQuery)) + "\n" +
+			"Target Entity Type: " + or(prof.TargetEntityKind, role) + "\n" +
+			"Target Industries / Focus: " + or(strings.Join(prof.TargetIndustries, ", "), "relevant organizations") + "\n" +
+			"Target Decision Makers: " + or(strings.Join(prof.DecisionMakerTitles, ", "), "leadership") + "\n" +
+			"Geography: " + or(geo, "matching target location")
+		if len(prof.InvestmentStage) > 0 {
+			icpBlock += "\nTarget Investment Stage: " + strings.Join(prof.InvestmentStage, ", ")
+		}
+		if prof.ICPCriteria.Description != "" {
+			icpBlock += "\nQualification Criteria: " + prof.ICPCriteria.Description
+		}
+		if len(prof.ExclusionRules.ExcludedKeywords) > 0 {
+			icpBlock += "\nExclusion Rules (score 0-20): " + strings.Join(prof.ExclusionRules.ExcludedKeywords, ", ")
+		}
+		guide = "Scoring guide:\n" +
+			"- 70-100 (Hot): Genuine target " + role + " matching criteria & geography with verified official site/contact evidence\n" +
+			"- 50-69 (Warm): Genuine target " + role + " matching core criteria, partial contact details\n" +
+			"- 30-49 (Cold): Potential fit lacking verified official domain/contacts\n" +
+			"- 0-29 (Unqualified): Off-target entity, wrong sector/role, directory/listicle, or excluded entity"
+		example = `Return JSON: {"scores": [
+  {"id": 1, "score": 82, "tier": "hot", "reason": "Verified target organization matching thesis, stage/ICP, and official website"},
+  {"id": 2, "score": 15, "tier": "unqualified", "reason": "Directory aggregator, regulator, or non-matching entity"}
+]}`
+	} else if isEdu {
+		icpBlock = `We sell: iCloudEMS Higher Education ERP — Integrated University Management System covering student lifecycle, admissions, examination management, outcome-based education (OBE), NAAC/NBA compliance, and campus administration.
+Target entities: Indian private universities, deemed universities, engineering colleges, management institutes, and autonomous degree colleges.
+Target audience: Chancellors, Vice-Chancellors, Registrars, Deans, Directors, CIOs, IT Heads, Controllers of Examinations.
+Disqualification rule: Disqualify (score 0-20) any manufacturing business, product supplier, generic software firm, commercial agency, or education directory listicle.`
+		guide = `Scoring guide:
+- 70-100 (Hot): Genuine Indian private university, deemed university, or engineering/management college matching the target location with official website or key contact info
+- 50-69 (Warm): Genuine educational institution matching target criteria, missing some contact details
+- 30-49 (Cold): Educational trust/society or affiliated academic campus
+- 0-29 (Unqualified): Non-educational company, manufacturing firm, recruitment agency, or directory aggregator`
+		example = `Return JSON: {"scores": [
+  {"id": 1, "score": 85, "tier": "hot", "reason": "Leading private engineering college with official website"},
+  {"id": 2, "score": 15, "tier": "unqualified", "reason": "Manufacturing engineering company, not an educational institution"}
+]}`
+	}
 	return `Score each lead 0-100 based on how well they match our Ideal Customer Profile (ICP).
 
 OUR ICP:
-` + icpText() + `
+` + icpBlock + `
 
 LEADS:
 ` + scoreUntrustedNote + `
 ` + strings.Join(lines, "\n") + `
 
-Scoring guide:
-- 70-100 (Hot): Perfect ICP match — right industry, right city, right size, has contact info
-- 50-69 (Warm): Good match — most criteria met, some gaps
-- 30-49 (Cold): Partial match — related industry or city, missing key data
-- 0-29 (Unqualified): Poor match — wrong industry, no useful data
+` + guide + `
 
-Return JSON: {"scores": [
-  {"id": 1, "score": 75, "tier": "hot", "reason": "IT staffing in Bangalore, 100+ employees, has email"},
-  {"id": 2, "score": 35, "tier": "cold", "reason": "Related industry but no contact info"}
-]}`
+` + example
 }
 
 // AIScoreLeads is ai_score_leads: batches of five, score clamped to 0..100 and the tier derived

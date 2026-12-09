@@ -1,6 +1,6 @@
 import { useState, useCallback, useEffect, useRef } from "react"
 import { useConfirm } from "@/components/dialog-provider"
-import { useParams, useNavigate } from "react-router-dom"
+import { useParams, useNavigate, useSearchParams } from "react-router-dom"
 import { toast } from "@/lib/notify"
 import {
   ArrowLeft, Mail, Phone, Globe, Link2, AtSign,
@@ -19,8 +19,11 @@ import {
 } from "@/components/ui/select"
 import { EditableCell } from "@/components/editable-cell"
 import { MarkdownContent } from "@/components/markdown-content"
-import { useLead, useLeadTimeline, useUpdateLead, useUpdateStatus, useDeleteLead } from "@/lib/hooks"
+import { CompanyIntelligencePanel } from "@/components/company-intelligence-panel"
+import { InvestorIntelligencePanel } from "@/components/investor-intelligence-panel"
+import { useLead, useLeadTimeline, useLeadIntelligence, useLeadIntelligenceTimeline, useAnalyzeCompany, useUpdateLead, useUpdateStatus, useDeleteLead } from "@/lib/hooks"
 import { enrichLead, type EnrichAction } from "@/lib/api"
+import { parseScoreBreakdown, scoreLabel } from "@/lib/score-breakdown"
 import { useQueryClient } from "@tanstack/react-query"
 import { queryKeys } from "@/lib/query-client"
 
@@ -93,7 +96,7 @@ function PropertyRow({ icon, label, children, provenance }: {
 }
 
 // ── Decision Maker Card ─────────────────────────────────────────
-function DecisionMakerCard({ dm }: { dm: { name?: string; title?: string; linkedin?: string; email?: string } }) {
+function DecisionMakerCard({ dm }: { dm: { name?: string; title?: string; linkedin?: string; email?: string; role?: string } }) {
   return (
     <div className="flex items-center gap-2.5 p-2.5 rounded-lg border bg-card hover:bg-muted/30 transition-colors">
       <div className="size-8 rounded-full bg-primary/10 flex items-center justify-center shrink-0">
@@ -101,7 +104,10 @@ function DecisionMakerCard({ dm }: { dm: { name?: string; title?: string; linked
       </div>
       <div className="min-w-0 flex-1">
         <div className="text-sm font-medium truncate">{dm.name || "Unknown"}</div>
-        {dm.title && <div className="text-xs text-muted-foreground truncate">{dm.title}</div>}
+        <div className="text-xs text-muted-foreground truncate">
+          {dm.title || ""}
+          {dm.role ? ` · ${dm.role}` : ""}
+        </div>
       </div>
       {dm.linkedin && (
         <a href={dm.linkedin} target="_blank" rel="noopener" onClick={e => e.stopPropagation()}
@@ -231,6 +237,33 @@ export default function LeadDetailPage() {
   const updateLead = useUpdateLead()
   const updateStatus = useUpdateStatus()
   const deleteLead = useDeleteLead()
+  const intelligence = useLeadIntelligence(leadId)
+  const intelTimeline = useLeadIntelligenceTimeline(leadId)
+  const analyzeCompany = useAnalyzeCompany(leadId)
+  const [searchParams, setSearchParams] = useSearchParams()
+  const requestedTab = searchParams.get("tab")
+  const validTab =
+    requestedTab === "overview" ||
+    requestedTab === "research" ||
+    requestedTab === "activity"
+      ? requestedTab
+      : null
+  const [tab, setTab] = useState(validTab ?? "overview")
+
+  useEffect(() => {
+    if (validTab) setTab(validTab)
+  }, [validTab])
+
+  const runAnalyzeCompany = useCallback((forceRefresh: boolean) => {
+    if (analyzeCompany.isPending) return
+    analyzeCompany.mutate({ forceRefresh }, {
+      onSuccess: ({ cached, payload }) => {
+        if (payload.status === "robots_blocked" || payload.status === "no_pages") toast.error("Company analysis found nothing to read")
+        else toast.success(cached ? "Loaded cached company intelligence" : "Company analysis completed")
+      },
+      onError: (e) => toast.error(e.message),
+    })
+  }, [analyzeCompany])
 
   const [enriching, setEnriching] = useState<string | null>(null)
   const [researchContent, setResearchContent] = useState("")
@@ -277,9 +310,10 @@ export default function LeadDetailPage() {
 
   const tier = lead.score_tier || "cold"
   const location = [lead.city, lead.state].filter(Boolean).join(", ")
+  const breakdown = parseScoreBreakdown(lead.field_provenance)
 
   // Parse decision makers
-  let decisionMakers: Array<{ name?: string; title?: string; linkedin?: string; email?: string }> = []
+  let decisionMakers: Array<{ name?: string; title?: string; linkedin?: string; email?: string; role?: string }> = []
   try { if (lead.decision_makers) decisionMakers = JSON.parse(lead.decision_makers) } catch {}
 
   // Parse hiring signals
@@ -323,7 +357,19 @@ export default function LeadDetailPage() {
 
           {/* Quick actions row */}
           <div className="flex items-center gap-2 flex-wrap">
-            <Badge variant="outline" className={TIER_BG[tier]}>{lead.score} · {tier}</Badge>
+            <Badge variant="outline" className={TIER_BG[tier]}>
+              {breakdown.primaryKind ? scoreLabel(breakdown.primaryKind) : "Score"} {lead.score} · {tier}
+            </Badge>
+            {breakdown.confidence != null && (
+              <Badge variant="outline" className="text-muted-foreground">
+                Confidence {Math.round(breakdown.confidence * 100)}%
+              </Badge>
+            )}
+            {breakdown.completeness != null && (
+              <Badge variant="outline" className="text-muted-foreground">
+                Completeness {Math.round(breakdown.completeness * 100)}%
+              </Badge>
+            )}
             <Select value={lead.status || "new"} onValueChange={(v) => { const status = v ?? "new"; updateStatus.mutate({ id: leadId, status }); toast.success(`Status → ${status}`) }}>
               <SelectTrigger className="h-6 w-auto text-xs border-dashed gap-1 px-2"><SelectValue /></SelectTrigger>
               <SelectContent>{STATUS_OPTIONS.map(s => <SelectItem key={s} value={s}>{s}</SelectItem>)}</SelectContent>
@@ -337,6 +383,53 @@ export default function LeadDetailPage() {
             </div>
           </div>
 
+          {(breakdown.icpFit != null || breakdown.buyingIntent != null || breakdown.investorFit != null ||
+            breakdown.productFit != null || breakdown.thesisAlignment != null || breakdown.stageAlignment != null ||
+            breakdown.geographyAlignment != null || breakdown.discoveryScore != null || breakdown.enrichedScore != null) && (
+            <div className="flex flex-wrap gap-2 text-xs">
+              {breakdown.discoveryScore != null && (
+                <span className="rounded-md border px-2 py-1 bg-card text-muted-foreground">Discovery <strong className="tabular-nums ml-1 text-foreground">{breakdown.discoveryScore}</strong></span>
+              )}
+              {breakdown.enrichedScore != null && (
+                <span className="rounded-md border px-2 py-1 bg-card text-muted-foreground">Enriched <strong className="tabular-nums ml-1 text-foreground">{breakdown.enrichedScore}</strong></span>
+              )}
+              {breakdown.icpFit != null && (
+                <span className="rounded-md border px-2 py-1 bg-card">ICP Fit <strong className="tabular-nums ml-1">{breakdown.icpFit}</strong></span>
+              )}
+              {breakdown.productFit != null && (
+                <span className="rounded-md border px-2 py-1 bg-card">Product Fit <strong className="tabular-nums ml-1">{breakdown.productFit}</strong></span>
+              )}
+              {breakdown.productFit == null && breakdown.unknowns.includes("product_fit") && (
+                <span className="rounded-md border px-2 py-1 bg-card text-muted-foreground">Product Fit <strong className="ml-1 font-normal">unknown</strong></span>
+              )}
+              {breakdown.buyingIntent != null && (
+                <span className="rounded-md border px-2 py-1 bg-card">Buying Intent <strong className="tabular-nums ml-1">{breakdown.buyingIntent}</strong></span>
+              )}
+              {breakdown.investorFit != null && (
+                <span className="rounded-md border px-2 py-1 bg-card">Investor Fit <strong className="tabular-nums ml-1">{breakdown.investorFit}</strong></span>
+              )}
+              {breakdown.thesisAlignment != null && (
+                <span className="rounded-md border px-2 py-1 bg-card">Thesis <strong className="tabular-nums ml-1">{breakdown.thesisAlignment}</strong></span>
+              )}
+              {breakdown.stageAlignment != null && (
+                <span className="rounded-md border px-2 py-1 bg-card">Stage <strong className="tabular-nums ml-1">{breakdown.stageAlignment}</strong></span>
+              )}
+              {breakdown.geographyAlignment != null && (
+                <span className="rounded-md border px-2 py-1 bg-card">Geo <strong className="tabular-nums ml-1">{breakdown.geographyAlignment}</strong></span>
+              )}
+            </div>
+          )}
+          {(breakdown.unknowns.length > 0 || breakdown.contradictions.length > 0) && (
+            <div className="flex flex-wrap gap-1.5 text-xs">
+              {breakdown.contradictions.map(c => (
+                <Badge key={`c-${c}`} variant="destructive" className="font-normal">{c.replace(/_/g, " ")}</Badge>
+              ))}
+              {breakdown.unknowns.map(u => (
+                <Badge key={`u-${u}`} variant="outline" className="font-normal text-muted-foreground">{u.replace(/_/g, " ")} · unknown</Badge>
+              ))}
+            </div>
+          )}
+
           <CompletenessBar lead={lead} />
         </div>
 
@@ -346,12 +439,14 @@ export default function LeadDetailPage() {
             <div className="text-xs font-medium text-muted-foreground flex items-center gap-1.5 mb-2">
               <Sparkles className="size-3 text-amber-500" /> Enrich with AI
             </div>
-            <div className="grid grid-cols-2 md:grid-cols-5 gap-2">
+            <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-2">
               <EnrichButton icon={<Search className="size-4" />} label="Research" desc="AI analysis" loading={enriching === "web_research"} disabled={!!enriching} onClick={() => handleEnrich("web_research")} />
               <EnrichButton icon={<Mail className="size-4" />} label="Find Email" desc="Email patterns" loading={enriching === "find_emails"} disabled={!!enriching} onClick={() => handleEnrich("find_emails")} />
               <EnrichButton icon={<Globe className="size-4" />} label="Scrape Web" desc="Website data" loading={enriching === "scrape_website"} disabled={!!enriching || !lead.website} onClick={() => handleEnrich("scrape_website")} />
               <EnrichButton icon={<Phone className="size-4" />} label="Find Phone" desc="Contact number" loading={enriching === "find_phone"} disabled={!!enriching} onClick={() => handleEnrich("find_phone")} />
               <EnrichButton icon={<MapPin className="size-4" />} label="Find Address" desc="OSM + web" loading={enriching === "find_address"} disabled={!!enriching} onClick={() => handleEnrich("find_address")} />
+              <EnrichButton icon={<Building2 className="size-4" />} label="Analyze Company" desc="Sourced website claims" loading={analyzeCompany.isPending} disabled={!!enriching || analyzeCompany.isPending || !lead.website}
+                onClick={() => { setTab("research"); runAnalyzeCompany(intelligence.data?.status !== undefined && intelligence.data.status !== "not_analyzed") }} />
             </div>
             {enrichLog.length > 0 && (
               <div className="space-y-1 pt-2 border-t mt-2">
@@ -367,7 +462,24 @@ export default function LeadDetailPage() {
         )}
 
         {/* ═══ TABS ═══ */}
-        <Tabs defaultValue="overview" className="space-y-3">
+        <Tabs
+          value={tab}
+          onValueChange={(v) => {
+            const next = String(v)
+            setTab(next)
+            if (searchParams.has("tab")) {
+              setSearchParams(
+                (prev) => {
+                  const p = new URLSearchParams(prev)
+                  p.set("tab", next)
+                  return p
+                },
+                { replace: true }
+              )
+            }
+          }}
+          className="space-y-3"
+        >
           <TabsList>
             <TabsTrigger value="overview">Overview</TabsTrigger>
             <TabsTrigger value="research">Research</TabsTrigger>
@@ -503,6 +615,28 @@ export default function LeadDetailPage() {
                 <p className="text-sm text-muted-foreground italic">No research yet. Use the Enrich button to generate an AI analysis.</p>
               )}
             </div>
+            {intelligence.data?.track === "investor" || intelligence.data?.investor_intelligence || lead.specialization?.toLowerCase().startsWith("investor") ? (
+              <InvestorIntelligencePanel
+                website={lead.website}
+                data={intelligence.data}
+                investor={intelligence.data?.investor_intelligence}
+                loading={intelligence.isLoading}
+                loadError={intelligence.error}
+                onRetryLoad={() => intelligence.refetch()}
+              />
+            ) : (
+              <CompanyIntelligencePanel
+                website={lead.website}
+                data={intelligence.data}
+                loading={intelligence.isLoading}
+                loadError={intelligence.error}
+                onRetryLoad={() => intelligence.refetch()}
+                analyzing={analyzeCompany.isPending}
+                analyzeError={analyzeCompany.error}
+                disabled={!!enriching}
+                onAnalyze={runAnalyzeCompany}
+              />
+            )}
             {lead.yupcha_value_prop && (
               <div className="rounded-lg border p-5">
                 <h3 className="text-sm font-medium mb-2">Value Proposition</h3>
@@ -532,6 +666,90 @@ export default function LeadDetailPage() {
                   </div>
                 ))}
                 {!timeline.isLoading && !timeline.data?.items.length && <p className="py-4 text-center text-xs text-muted-foreground">No activity recorded yet.</p>}
+                {breakdown.scoreHistory.length > 0 && (
+                  <div className="space-y-2 border-t pt-3" data-testid="phase4-score-history">
+                    <h4 className="text-xs font-medium text-muted-foreground">Score history</h4>
+                    {breakdown.scoreHistory.map((snap) => (
+                      <div key={`score-snap-${snap.snapshotId}`} className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/20 px-2.5 py-2 text-xs">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Badge variant={snap.stage === "discovery" ? "outline" : "secondary"} className="text-[10px] capitalize">
+                            {snap.stage}
+                          </Badge>
+                          <span className="font-medium tabular-nums">{snap.score}</span>
+                          {snap.primaryKind && (
+                            <span className="text-muted-foreground">{scoreLabel(snap.primaryKind)}</span>
+                          )}
+                          {snap.reason && (
+                            <span className="text-muted-foreground">· {snap.reason.replace(/_/g, " ")}</span>
+                          )}
+                        </div>
+                        {snap.timestamp && (
+                          <span className="text-[11px] text-muted-foreground tabular-nums">
+                            {new Date(snap.timestamp).toLocaleString()}
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {(intelTimeline.data?.product_fit || intelTimeline.data?.thesis_alignment) && (
+                  <div className="space-y-2 border-t pt-3" data-testid="phase4-fit-timeline">
+                    <h4 className="text-xs font-medium text-muted-foreground">Product fit &amp; thesis alignment</h4>
+                    {intelTimeline.data.product_fit && (
+                      <div className="rounded-md border bg-muted/20 p-2.5 text-xs space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-medium">Product Fit</span>
+                          <Badge variant="outline" className="text-[10px]">{intelTimeline.data.product_fit.evidence_status || intelTimeline.data.product_fit.status}</Badge>
+                          {typeof intelTimeline.data.product_fit.score === "number" ? (
+                            <Badge variant="secondary" className="text-[10px] tabular-nums">{intelTimeline.data.product_fit.score}</Badge>
+                          ) : (
+                            <Badge variant="outline" className="text-[10px] text-muted-foreground">unknown</Badge>
+                          )}
+                        </div>
+                        {intelTimeline.data.product_fit.why_relevant && (
+                          <p className="text-muted-foreground">{intelTimeline.data.product_fit.why_relevant}</p>
+                        )}
+                      </div>
+                    )}
+                    {intelTimeline.data.thesis_alignment && (
+                      <div className="rounded-md border bg-muted/20 p-2.5 text-xs space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-medium">Thesis Alignment</span>
+                          <Badge variant="outline" className="text-[10px]">{intelTimeline.data.thesis_alignment.evidence_status || intelTimeline.data.thesis_alignment.status}</Badge>
+                          {typeof intelTimeline.data.thesis_alignment.thesis_alignment === "number" && (
+                            <Badge variant="secondary" className="text-[10px] tabular-nums">Thesis {intelTimeline.data.thesis_alignment.thesis_alignment}</Badge>
+                          )}
+                          {typeof intelTimeline.data.thesis_alignment.stage_alignment === "number" && (
+                            <Badge variant="secondary" className="text-[10px] tabular-nums">Stage {intelTimeline.data.thesis_alignment.stage_alignment}</Badge>
+                          )}
+                          {typeof intelTimeline.data.thesis_alignment.geography_alignment === "number" && (
+                            <Badge variant="secondary" className="text-[10px] tabular-nums">Geo {intelTimeline.data.thesis_alignment.geography_alignment}</Badge>
+                          )}
+                        </div>
+                        {intelTimeline.data.thesis_alignment.why_relevant && (
+                          <p className="text-muted-foreground">{intelTimeline.data.thesis_alignment.why_relevant}</p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+                {intelTimeline.data?.signals && intelTimeline.data.signals.length > 0 && (
+                  <div className="space-y-2 border-t pt-3" data-testid="intelligence-timeline-signals">
+                    <h4 className="text-xs font-medium text-muted-foreground">Buying &amp; research signals</h4>
+                    {intelTimeline.data.signals.map((sig) => (
+                      <div key={`intel-sig-${sig.id}`} className="rounded-md border bg-muted/20 p-2.5 text-xs space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-medium">{sig.title || sig.signal_type || "Signal"}</span>
+                          {sig.signal_type && <Badge variant="outline" className="text-[10px]">{sig.signal_type}</Badge>}
+                          {sig.meta && typeof sig.meta.confidence === "number" && (
+                            <Badge variant="secondary" className="text-[10px]">{Math.round(sig.meta.confidence * 100)}% conf</Badge>
+                          )}
+                        </div>
+                        {sig.description && <p className="text-muted-foreground">{sig.description}</p>}
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           </TabsContent>

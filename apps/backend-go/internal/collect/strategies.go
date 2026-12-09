@@ -9,8 +9,47 @@ import (
 
 	"golang.org/x/net/html"
 
+	"github.com/debpalash/OpenGTM/apps/backend-go/internal/leadscore"
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/leadweb"
+	"github.com/debpalash/OpenGTM/apps/backend-go/internal/searchprofile"
 )
+
+func (j *job) activeTracks() []*searchprofile.SearchProfile {
+	if j.profile != nil {
+		return j.profile.ExpandTracks()
+	}
+	return []*searchprofile.SearchProfile{searchprofile.AnalyzePrompt(context.Background(), j.query, nil)}
+}
+
+func trackAllowsStrategy(track *searchprofile.SearchProfile, name string) bool {
+	if track == nil || len(track.SourcePreferences.PreferredStrategies) == 0 {
+		return true
+	}
+	for _, s := range track.SourcePreferences.PreferredStrategies {
+		if strings.EqualFold(s, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func stampLeadProfile(l *Lead, track *searchprofile.SearchProfile, rawPrompt string) {
+	if l == nil || track == nil || track.IsLegacyDefault {
+		return
+	}
+	l.SearchProfile = track
+	l.TargetType = track.TargetRoleLabel()
+	if l.Specialization == "" || strings.TrimSpace(l.Specialization) == strings.TrimSpace(rawPrompt) {
+		l.Specialization = track.PrimarySpecialization()
+	}
+	if l.IndustryTags == "" {
+		l.IndustryTags = track.IndustryTagsString()
+	}
+	setLeadFieldProvenance(l, map[string]any{
+		"profile_id":  track.ProfileID,
+		"target_type": track.TargetRoleLabel(),
+	})
+}
 
 // The seven discovery strategies of JobRunner (job_runner.py _search_*). Each returns the leads
 // it found; failures inside a strategy degrade to fewer leads, as legacy.
@@ -24,9 +63,65 @@ func (j *job) discovered(stage string, lead ...any) {
 }
 
 func (j *job) search(ctx context.Context, q string, n int) []leadweb.Hit {
+	return j.searchPage(ctx, q, n, 0)
+}
+
+func (j *job) searchPage(ctx context.Context, q string, n, offset int) []leadweb.Hit {
 	ctx, cancel := context.WithTimeout(ctx, j.r.Knobs.SearchTimeout)
 	defer cancel()
+	if offset > 0 {
+		if ps, ok := j.r.Web.(PageSearcher); ok {
+			return ps.SearchPage(ctx, q, n, offset)
+		}
+		return nil
+	}
 	return j.r.Web.Search(ctx, q, n)
+}
+
+// searchPaged collects up to want hits across SERP pages (pageSize per request).
+// startPage is the 0-based page index to begin at (resume). Returns hits and next page index.
+func (j *job) searchPaged(ctx context.Context, q string, pageSize, want, startPage int) (hits []leadweb.Hit, nextPage int) {
+	if pageSize <= 0 {
+		pageSize = 10
+	}
+	if want <= 0 {
+		want = pageSize
+	}
+	page := startPage
+	if page < 0 {
+		page = 0
+	}
+	seen := map[string]struct{}{}
+	for len(hits) < want {
+		if ctx.Err() != nil {
+			break
+		}
+		batch := j.searchPage(ctx, q, pageSize, page*pageSize)
+		if len(batch) == 0 {
+			break
+		}
+		added := 0
+		for _, h := range batch {
+			k := strings.ToLower(strings.TrimSpace(h.Href))
+			if k == "" {
+				k = strings.ToLower(h.Title) + "|" + h.Body
+			}
+			if _, ok := seen[k]; ok {
+				continue
+			}
+			seen[k] = struct{}{}
+			hits = append(hits, h)
+			added++
+			if len(hits) >= want {
+				break
+			}
+		}
+		page++
+		if added == 0 || len(batch) < pageSize {
+			break
+		}
+	}
+	return hits, page
 }
 
 func (j *job) fetch(ctx context.Context, url string, timeout time.Duration) (string, bool) {
@@ -86,27 +181,220 @@ func slice(xs []string, a, b int) []string {
 // ── Google Maps ─────────────────────────────────────────────────────────────
 
 func (j *job) searchMaps(ctx context.Context) []*Lead {
-	j.progress("maps", "🗺️ Searching Google Maps...")
-	city := GeoCity(j.query)
+	var all []*Lead
+	for _, track := range j.activeTracks() {
+		if !trackAllowsStrategy(track, "maps") {
+			continue
+		}
+		all = append(all, j.searchMapsForTrack(ctx, track)...)
+	}
+	return all
+}
+
+// indiaCityRotationPool is the Tier-1/2/3 India city pool for stateful Maps rotation (P1.1).
+var indiaCityRotationPool = []string{
+	// Tier-1
+	"Delhi", "Bangalore", "Mumbai", "Pune", "Hyderabad", "Chennai", "Kolkata", "Ahmedabad",
+	// Tier-2
+	"Jaipur", "Lucknow", "Chandigarh", "Indore", "Bhopal", "Coimbatore", "Nagpur", "Surat",
+	"Vadodara", "Visakhapatnam", "Patna", "Bhubaneswar",
+	// Tier-3
+	"Mysore", "Madurai", "Ranchi", "Raipur", "Guwahati", "Dehradun", "Mangalore", "Trichy",
+	"Warangal", "Jodhpur", "Amritsar", "Allahabad",
+}
+
+func indiaDiscoveryCities(track *searchprofile.SearchProfile, query string) []string {
+	if c := GeoCity(query); c != "" {
+		return []string{c}
+	}
+	if track != nil && !track.IsLegacyDefault {
+		if len(track.Geography.Cities) > 0 {
+			return append([]string(nil), track.Geography.Cities...)
+		}
+		for _, c := range track.Geography.Countries {
+			if strings.EqualFold(strings.TrimSpace(c), "india") {
+				return append([]string(nil), indiaCityRotationPool...)
+			}
+		}
+		if r := strings.ToLower(strings.TrimSpace(track.Geography.Region)); r == "india" || r == "in" {
+			return append([]string(nil), indiaCityRotationPool...)
+		}
+	}
+	return nil
+}
+
+// rotateIndiaCities returns up to maxN cities starting at cursor, skipping visited,
+// and advances the resume cursor/visited set for durable cross-run coverage.
+func rotateIndiaCities(pool []string, resume *DiscoveryResume, maxN int) []string {
+	if maxN <= 0 {
+		maxN = 4
+	}
+	if len(pool) == 0 {
+		return nil
+	}
+	if resume == nil {
+		if len(pool) > maxN {
+			return append([]string(nil), pool[:maxN]...)
+		}
+		return append([]string(nil), pool...)
+	}
+	visited := map[string]bool{}
+	for _, c := range resume.VisitedCities {
+		visited[strings.ToLower(strings.TrimSpace(c))] = true
+	}
+	start := resume.CityCursor % len(pool)
+	out := make([]string, 0, maxN)
+	for i := 0; i < len(pool) && len(out) < maxN; i++ {
+		idx := (start + i) % len(pool)
+		city := pool[idx]
+		key := strings.ToLower(city)
+		if visited[key] && len(visited) < len(pool) {
+			continue
+		}
+		out = append(out, city)
+		visited[key] = true
+		resume.VisitedCities = appendUniqueCity(resume.VisitedCities, city)
+	}
+	if len(out) == 0 {
+		// Full cycle complete — reset visited and take next window.
+		resume.VisitedCities = nil
+		visited = map[string]bool{}
+		for i := 0; i < len(pool) && len(out) < maxN; i++ {
+			idx := (start + i) % len(pool)
+			city := pool[idx]
+			out = append(out, city)
+			resume.VisitedCities = appendUniqueCity(resume.VisitedCities, city)
+		}
+	}
+	resume.CityCursor = (start + len(out)) % len(pool)
+	return out
+}
+
+func appendUniqueCity(xs []string, city string) []string {
+	city = strings.TrimSpace(city)
 	if city == "" {
+		return xs
+	}
+	low := strings.ToLower(city)
+	for _, x := range xs {
+		if strings.ToLower(x) == low {
+			return xs
+		}
+	}
+	return append(xs, city)
+}
+
+func (j *job) searchMapsForTrack(ctx context.Context, track *searchprofile.SearchProfile) []*Lead {
+	j.progress("maps", "🗺️ Searching Google Maps...")
+	qSrc := j.query
+	if track != nil && !track.IsLegacyDefault {
+		qSrc = or(track.ConciseQuery, j.query)
+	}
+	cities := indiaDiscoveryCities(track, j.query)
+	if len(cities) == 0 {
 		return nil
 	}
-	clean := pyStrip(strings.ReplaceAll(pyLower(j.query), pyLower(city), ""))
-	q := clean
-	if q == "" {
-		q = j.query
-	}
-	places, err := j.r.Discovery.Maps(ctx, q, city, 20)
-	if err != nil {
-		j.progress("maps", "⚠️ Maps error: "+err.Error())
-		return nil
+	// Stateful city rotation (P1.1): prefer unvisited Tier-1/2/3 cities across runs.
+	if len(cities) > 4 {
+		cities = rotateIndiaCities(cities, &j.plan.Resume, 4)
+		j.persistDiscoveryResume(ctx)
 	}
 	var leads []*Lead
-	for _, p := range places {
-		l := NewLead(Lead{Company: p.Company, Website: p.Website, Phone: p.Phone, City: p.City,
-			Specialization: p.Specialization, Notes: p.Notes, Source: p.Source})
-		leads = append(leads, l)
-		j.discovered("maps", "company", l.Company, "email", l.Email, "phone", l.Phone)
+	seenCompany := map[string]bool{}
+	seenDomain := map[string]bool{}
+	cityStatus := map[string]map[string]any{}
+	failedCities := 0
+	for _, city := range cities {
+		if ctx.Err() != nil {
+			cityStatus[city] = map[string]any{"status": "skipped", "count": 0, "error": ctx.Err().Error()}
+			failedCities++
+			continue
+		}
+		clean := pyStrip(strings.ReplaceAll(pyLower(qSrc), pyLower(city), ""))
+		q := clean
+		if q == "" {
+			q = qSrc
+		}
+		perCityTimeout := 40 * time.Second
+		if dl, ok := ctx.Deadline(); ok {
+			rem := time.Until(dl) - 5*time.Second
+			if rem <= 2*time.Second {
+				cityStatus[city] = map[string]any{"status": "timeout", "count": 0, "error": "stage_deadline_near"}
+				failedCities++
+				continue
+			}
+			if rem < perCityTimeout {
+				perCityTimeout = rem
+			}
+		}
+		cctx, cancel := context.WithTimeout(ctx, perCityTimeout)
+		places, err := j.r.Discovery.Maps(cctx, q, city, 10)
+		cancel()
+		if err != nil {
+			status := "error"
+			if cctx.Err() == context.DeadlineExceeded {
+				status = "timeout"
+			}
+			cityStatus[city] = map[string]any{"status": status, "count": 0, "error": err.Error()}
+			failedCities++
+			j.progress("maps", "⚠️ Maps error: "+err.Error())
+			continue
+		}
+		added := 0
+		for _, p := range places {
+			rawName := strings.TrimSpace(p.Company)
+			companyName := rawName
+			cityName := p.City
+			if clean, exCity := searchprofile.CleanEntityCandidate(rawName, p.Website, p.Source); clean != "" {
+				companyName = clean
+				if cityName == "" && exCity != "" {
+					cityName = exCity
+				}
+			}
+			ck := strings.ToLower(strings.TrimSpace(companyName))
+			if ck == "" || seenCompany[ck] {
+				continue
+			}
+			dom := ""
+			if p.Website != "" {
+				dom = leadweb.RegistrableDomain(hostOf(p.Website))
+				if dom != "" && seenDomain[dom] {
+					continue
+				}
+			}
+			l := NewLead(Lead{Company: companyName, Website: p.Website, Phone: p.Phone, City: cityName,
+				Specialization: p.Specialization, Notes: p.Notes, Source: p.Source})
+			if rawName != "" && rawName != companyName {
+				setLeadFieldProvenance(l, map[string]any{"raw_source_name": rawName})
+			}
+			if track != nil && !track.IsLegacyDefault {
+				stampLeadProfile(l, track, j.query)
+				if ok, _ := ValidateLeadLight(l); !ok {
+					continue
+				}
+				if l.Website != "" && (leadweb.MatchesDomainList(l.Website, track.ExclusionRules.ExcludedDomains) || leadweb.IsPlatformOrDirectoryDomain(l.Website)) {
+					l.Website = ""
+				}
+				if l.Phone != "" && l.PhoneProvider == "" {
+					l.PhoneProvider = "directory_unverified"
+				}
+			}
+			seenCompany[ck] = true
+			if dom != "" {
+				seenDomain[dom] = true
+			}
+			leads = append(leads, l)
+			added++
+			j.discovered("maps", "company", l.Company, "email", l.Email, "phone", l.Phone)
+		}
+		cityStatus[city] = map[string]any{"status": "ok", "count": added}
+	}
+	if failedCities > 0 && len(leads) > 0 {
+		j.setStrategyDetail("maps", "cities", cityStatus)
+		j.setStrategyDetail("maps", "partial", true)
+	} else if len(leads) == 0 && failedCities > 0 && failedCities == len(cities) && track != nil && !track.IsLegacyDefault {
+		j.setStrategyDetail("maps", "cities", cityStatus)
+		j.setStrategyDetail("maps", "all_failed", true)
 	}
 	return leads
 }
@@ -116,18 +404,96 @@ func (j *job) searchMaps(ctx context.Context) []*Lead {
 const aiBudget = 3
 
 func (j *job) searchAndScrape(ctx context.Context) []*Lead {
+	var all []*Lead
+	for _, track := range j.activeTracks() {
+		if !trackAllowsStrategy(track, "web") {
+			continue
+		}
+		all = append(all, j.searchAndScrapeForTrack(ctx, track)...)
+	}
+	return all
+}
+
+func trackGeoContext(track *searchprofile.SearchProfile, query string) (city, queryLoc, region string) {
+	city = GeoCity(query)
+	if track == nil || track.IsLegacyDefault {
+		return city, or(city, cityDefault()), DetectRegion(query, city)
+	}
+	if len(track.Geography.Cities) > 0 {
+		city = track.Geography.Cities[0]
+	}
+	queryLoc = city
+	if queryLoc == "" && len(track.Geography.States) > 0 {
+		queryLoc = track.Geography.States[0]
+	}
+	if queryLoc == "" && len(track.Geography.Countries) > 0 {
+		queryLoc = track.Geography.Countries[0]
+	}
+	region = strings.ToLower(strings.TrimSpace(track.Geography.Region))
+	if queryLoc == "" {
+		switch region {
+		case "eu":
+			queryLoc = "Europe"
+		case "us", "usa":
+			queryLoc = "United States"
+		case "uk":
+			queryLoc = "United Kingdom"
+		case "india", "in":
+			queryLoc = "India"
+		case "global":
+			queryLoc = ""
+		default:
+			queryLoc = cityDefault()
+		}
+	}
+	if region == "" {
+		region = DetectRegion(or(track.ConciseQuery, query), city)
+	}
+	return city, queryLoc, region
+}
+
+func isIndiaRegion(region, queryLoc string) bool {
+	r := strings.ToLower(strings.TrimSpace(region))
+	if r == "india" || r == "in" || r == "" {
+		return true
+	}
+	return strings.EqualFold(queryLoc, "India")
+}
+
+func (j *job) searchAndScrapeForTrack(ctx context.Context, track *searchprofile.SearchProfile) []*Lead {
 	var leads []*Lead
-	city := GeoCity(j.query)
+	legacy := track == nil || track.IsLegacyDefault
+	city, _, _ := trackGeoContext(track, j.query)
+	qForExpand := j.query
+	if !legacy {
+		qForExpand = or(track.ConciseQuery, j.query)
+	}
 	aiUsed := 0
 	var expanded []string
 	ectx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	expanded = AIExpandQuery(ectx, j.llm, j.query)
+	expanded = AIExpandQueryForProfile(ectx, j.llm, qForExpand, track)
 	timedOut := ectx.Err() != nil && ctx.Err() == nil
 	cancel()
 	if timedOut {
-		expanded = ExpandQuery(j.query)
+		expanded = ExpandQueryForProfile(qForExpand, track)
 	} else {
 		j.progress("web", fmt.Sprintf("🤖 AI generated %d search queries", len(expanded)))
+	}
+	if !legacy {
+		seenQ := map[string]bool{}
+		for _, q := range expanded {
+			seenQ[strings.ToLower(strings.TrimSpace(q))] = true
+		}
+		for _, sq := range SegmentWebQueriesForProfile(track, 4) {
+			if len(expanded) >= 6 {
+				break
+			}
+			key := strings.ToLower(strings.TrimSpace(sq))
+			if !seenQ[key] {
+				seenQ[key] = true
+				expanded = append(expanded, sq)
+			}
+		}
 	}
 	j.progress("web", fmt.Sprintf("🔍 Web search: %d queries...", len(expanded)))
 	seen := map[string]bool{}
@@ -140,19 +506,151 @@ func (j *job) searchAndScrape(ctx context.Context) []*Lead {
 			if r.Href == "" {
 				continue
 			}
+			if !legacy && leadweb.IsJunkURL(r.Href) {
+				continue
+			}
 			domain := hostOf(r.Href)
 			base := baseDomain(domain)
+			if !legacy {
+				if leadweb.MatchesDomainList(domain, track.ExclusionRules.ExcludedDomains) ||
+					leadweb.IsPlatformOrDirectoryDomain(domain) ||
+					(track.EffectiveEntityMode() != searchprofile.EntityEducationalInstitution && !hasGovKeyword(track.RawPrompt) && leadweb.IsGovOrAcademicDomain(r.Href)) {
+					continue
+				}
+				base = leadweb.RegistrableDomain(domain)
+			}
 			if IsSkipDomain(domain) || seen[base] {
 				continue
 			}
 			seen[base] = true
 			page, ok := j.fetch(ctx, r.Href, 8*time.Second)
 			if !ok {
+				if !legacy {
+					if cand := preserveTimedOutWebCandidate(r, domain, city, track, j.query); cand != nil {
+						leads = append(leads, cand)
+						j.discovered("web", "company", cand.Company, "source", "fetch_timeout_preserved")
+					}
+				}
 				continue
 			}
 			emails := leadweb.EmailsFromHTML(page)
 			phones := leadweb.PhonesFromHTML(page)
 			name := CompanyFromDomainExtended(domain)
+			if !legacy {
+				id := leadweb.ExtractPageIdentity(page)
+				rawTitle := firstNonEmpty(id.OrgName, id.Title, r.Title, id.H1)
+				name = searchprofile.ExtractEntityName(rawTitle, r.Href, name, track)
+				if clean, _ := searchprofile.CleanEntityCandidate(name, r.Href, "web_search"); clean != "" {
+					name = clean
+				}
+				okSite, canonical, reason, ev := searchprofile.VerifyWebsite(name, r.Href, id, track)
+				if !okSite && id.H1 != "" && id.H1 != rawTitle {
+					altName := searchprofile.ExtractEntityName(id.H1, r.Href, name, track)
+					if cleanAlt, _ := searchprofile.CleanEntityCandidate(altName, r.Href, "web_search"); cleanAlt != "" {
+						altName = cleanAlt
+					}
+					if okAlt, canAlt, _, evAlt := searchprofile.VerifyWebsite(altName, r.Href, id, track); okAlt {
+						name, canonical, okSite, ev = altName, canAlt, true, evAlt
+						reason = ""
+					}
+				}
+				ident := leadweb.AssessWebsiteIdentity(name, r.Href, id, track.ExclusionRules.ExcludedDomains, nil)
+				if !okSite {
+					// Preserve real organizations found through listing/directory pages:
+					// keep identity + source provenance, leave canonical website unverified.
+					if leadweb.IsListingIdentityFailure(reason) || ident.DirectoryOnly ||
+						leadweb.IsPlatformOrDirectoryDomain(r.Href) || leadweb.LooksLikeListingPage(r.Href, id) {
+						if clean, _ := searchprofile.CleanEntityCandidate(name, r.Href, "web_search"); clean != "" {
+							name = clean
+						}
+						if name == "" || runeLen(name) < 3 {
+							continue
+						}
+						l := NewLead(Lead{Company: name, Website: "", SourceURL: r.Href, City: city,
+							Description: truncRunes(firstNonEmpty(id.Description, r.Body), 300),
+							Source:      "web_search"})
+						stampLeadProfile(l, track, j.query)
+						if okV, _ := ValidateLeadLight(l); !okV {
+							continue
+						}
+						ident.SourceURL = r.Href
+						ident.DirectoryOnly = true
+						ident.WebsiteVerified = false
+						if ident.ListingDomain == "" {
+							ident.ListingDomain = leadweb.RegistrableDomain(domain)
+						}
+						if ident.Confidence == "" || ident.Confidence == leadweb.IdentityConfidenceNone {
+							ident.Confidence = leadweb.IdentityConfidenceLow
+						}
+						l.FieldProvenance = leadscore.StampIdentityAssessment(l.FieldProvenance, ident)
+						setLeadFieldProvenance(l, map[string]any{
+							"website_verified": false,
+							"directory_only":   true,
+							"listing_domain":   ident.ListingDomain,
+							"source_domain":    ident.SourceDomain,
+						})
+						leads = append(leads, l)
+						j.discovered("web", "company", l.Company, "source", "listing_preserved")
+					}
+					continue
+				}
+				if canonical != "" {
+					if cleanCan, _ := searchprofile.CleanEntityCandidate(canonical, r.Href, "web_search"); cleanCan != "" {
+						name = cleanCan
+					} else {
+						name = canonical
+					}
+				}
+				l := NewLead(Lead{Company: name, Website: r.Href, City: city,
+					Description: truncRunes(firstNonEmpty(id.Description, r.Body), 300),
+					Source:      "web_search"})
+				stampLeadProfile(l, track, j.query)
+				if okV, _ := ValidateLeadLight(l); !okV {
+					continue
+				}
+				bestEmail := searchprofile.SelectBestEmailForProfile(emails, domain, track)
+				if bestEmail != "" {
+					l.Email = bestEmail
+					l.EmailProvider = "official_website"
+					l.EmailConfidence = "website_verified"
+				}
+				var sec []string
+				for _, e := range emails {
+					if e != bestEmail && searchprofile.CleanEmailForProfile(e, r.Href, true, track) {
+						sec = append(sec, e)
+						if len(sec) >= 3 {
+							break
+						}
+					}
+				}
+				if len(sec) > 0 {
+					l.SecondaryEmails = strings.Join(sec, ", ")
+				}
+				if len(phones) > 0 {
+					l.Phone = phones[0]
+					l.PhoneProvider = "official_website"
+				}
+				if len(phones) > 1 {
+					l.SecondaryPhones = strings.Join(slice(phones, 1, 3), ", ")
+				}
+				ident.OK = true
+				ident.WebsiteVerified = true
+				ident.CanonicalDomain = leadweb.RegistrableDomain(domain)
+				ident.DirectoryOnly = false
+				l.FieldProvenance = leadscore.StampIdentityAssessment(l.FieldProvenance, ident)
+				setLeadFieldProvenance(l, map[string]any{
+					"website_verified":       true,
+					"official_domain":        leadweb.RegistrableDomain(domain),
+					"canonical_domain":       leadweb.RegistrableDomain(domain),
+					"email_verified_on_site": l.Email != "",
+					"phone_verified_on_site": l.Phone != "",
+					"matched_criteria":       ev,
+					"directory_only":         false,
+				})
+				leads = append(leads, l)
+				j.discovered("web", "company", l.Company, "email", l.Email, "phone", l.Phone)
+				continue
+			}
 			switch {
 			case name != "" && runeLen(name) >= 3 && (len(emails) > 0 || len(phones) > 0):
 				l := NewLead(Lead{Company: name, Website: r.Href, Email: first(emails), Phone: first(phones), City: city,
@@ -192,6 +690,78 @@ func (j *job) searchAndScrape(ctx context.Context) []*Lead {
 	return leads
 }
 
+// preserveTimedOutWebCandidate retains credible unverified official-domain hits
+// (e.g. *.ac.in, *.edu.in, *.edu) when the initial 8s fetch times out, so
+// downstream verification can retry without weakening identity or directory guards.
+func preserveTimedOutWebCandidate(r leadweb.Hit, domain, city string, track *searchprofile.SearchProfile, rawQuery string) *Lead {
+	if track == nil || track.IsLegacyDefault || r.Href == "" || domain == "" {
+		return nil
+	}
+	if leadweb.IsPlatformOrDirectoryDomain(domain) ||
+		leadweb.MatchesDomainList(domain, track.ExclusionRules.ExcludedDomains) ||
+		leadweb.LooksLikeListingPage(r.Href, leadweb.PageIdentity{Title: r.Title}) {
+		return nil
+	}
+	eduMode := track.EffectiveEntityMode() == searchprofile.EntityEducationalInstitution
+	if eduMode && leadweb.IsNonInstitutionEduDomain(domain) {
+		return nil
+	}
+	fallbackName := CompanyFromDomainExtended(domain)
+	name := fallbackName
+	if strings.TrimSpace(r.Title) != "" {
+		name = searchprofile.ExtractEntityName(r.Title, r.Href, fallbackName, track)
+		if clean, _ := searchprofile.CleanEntityCandidate(name, r.Href, "web_search"); clean != "" {
+			name = clean
+		}
+	}
+	if name == "" || runeLen(name) < 3 {
+		return nil
+	}
+	isAcademic := leadweb.IsAcademicDomain(r.Href)
+	if eduMode {
+		if !isAcademic {
+			if ok, _ := searchprofile.ValidateEntity(name, r.Href, r.Body, track); !ok {
+				return nil
+			}
+		}
+	} else {
+		if ok, _ := searchprofile.ValidateEntity(name, r.Href, r.Body, track); !ok {
+			return nil
+		}
+	}
+	candURL := NormalizeURL(r.Href)
+	l := NewLead(Lead{
+		Company:     name,
+		Website:     candURL,
+		SourceURL:   r.Href,
+		City:        city,
+		Description: truncRunes(r.Body, 300),
+		Source:      "web_search",
+	})
+	stampLeadProfile(l, track, rawQuery)
+	if okV, _ := ValidateLeadLight(l); !okV {
+		return nil
+	}
+	regDom := leadweb.RegistrableDomain(domain)
+	ident := leadweb.IdentityAssessment{
+		OK:              false,
+		WebsiteVerified: false,
+		DirectoryOnly:   false,
+		Confidence:      leadweb.IdentityConfidenceLow,
+		Reason:          "website_unfetched",
+		SourceURL:       r.Href,
+		SourceDomain:    regDom,
+	}
+	l.FieldProvenance = leadscore.StampIdentityAssessment(l.FieldProvenance, ident)
+	setLeadFieldProvenance(l, map[string]any{
+		"website_verified":      false,
+		"website_verify_reason": "website_unfetched",
+		"directory_only":        false,
+		"identity_confidence":   string(leadweb.IdentityConfidenceLow),
+	})
+	return l
+}
+
 // pyTruthyDefault is bool(d.get(k, def)).
 func pyTruthyDefault(d map[string]any, k string, def bool) bool {
 	v, ok := d[k]
@@ -206,25 +776,93 @@ func pyTruthyDefault(d map[string]any, k string, def bool) bool {
 var directoryHosts = []string{"clutch.co", "goodfirms.co", "g2.com", "softwaresuggest.com"}
 
 func (j *job) searchDirectories(ctx context.Context) []*Lead {
+	var all []*Lead
+	for _, track := range j.activeTracks() {
+		if !trackAllowsStrategy(track, "directories") {
+			continue
+		}
+		// Autonomous institutional/customer discovery must not mine software-vendor
+		// marketplaces (Clutch/G2/SoftwareSuggest). Exploratory and non-customer tracks keep directories.
+		if !(SourcePolicy{}).AllowStrategy("directories", track) {
+			j.progress("directories", "⏭ Skipping software-vendor marketplaces for autonomous buyer discovery")
+			continue
+		}
+		all = append(all, j.searchDirectoriesForTrack(ctx, track)...)
+	}
+	return all
+}
+
+func (j *job) searchDirectoriesForTrack(ctx context.Context, track *searchprofile.SearchProfile) []*Lead {
 	var leads []*Lead
-	city := GeoCity(j.query)
+	legacy := track == nil || track.IsLegacyDefault
+	city, cityOr, _ := trackGeoContext(track, j.query)
 	j.progress("directories", "📂 Searching directories...")
-	core := pyLower(j.query)
+	coreSrc := j.query
+	if !legacy {
+		coreSrc = or(track.ConciseQuery, j.query)
+	}
+	core := pyLower(coreSrc)
 	if city != "" {
 		core = pyStrip(strings.ReplaceAll(strings.ReplaceAll(core, pyLower(city), ""), " in ", " "))
 	}
-	cityOr := or(city, cityDefault())
-	queries := []string{
-		j.query + " site:clutch.co",
-		j.query + " site:goodfirms.co",
-		"site:clutch.co " + core + " companies " + cityOr,
-		"site:goodfirms.co " + core + " companies " + cityOr,
-		j.query + " companies list " + marketDefault(),
-	}
-	if city != "" {
-		queries = append(queries, j.query+" top firms "+city, "site:justdial.com "+core+" "+city)
+	var queries []string
+	if !legacy && len(track.SourcePreferences.QueryTemplates) > 0 {
+		locTargets := []string{cityOr}
+		if city == "" && len(track.Geography.States) > 0 {
+			for i, mc := range searchprofile.MajorCitiesForState(track.Geography.States[0]) {
+				if i >= 2 {
+					break
+				}
+				locTargets = append(locTargets, mc)
+			}
+		}
+		for li, loc := range locTargets {
+			repl := strings.NewReplacer("{city}", loc, "{q}", coreSrc, "{industry}", core)
+			for ti, tmpl := range track.SourcePreferences.QueryTemplates {
+				if li > 0 && ti >= 2 {
+					break
+				}
+				if q := pyStrip(repl.Replace(tmpl)); q != "" {
+					queries = append(queries, q)
+				}
+			}
+		}
+	} else if !legacy && track.TargetRoleLabel() == searchprofile.TargetRoleInvestor {
+		stage := "seed"
+		if len(track.InvestmentStage) > 0 {
+			stage = track.InvestmentStage[0]
+		}
+		queries = []string{
+			pyStrip(`"` + stage + `" "venture capital" "` + core + `" portfolio ` + cityOr),
+			pyStrip(`"` + core + `" "angel network" OR "seed fund" ` + cityOr),
+			pyStrip(`site:crunchbase.com/organization "` + core + `" investors ` + cityOr),
+			pyStrip(`"` + stage + `" investors "` + core + `" "submit pitch" OR "our portfolio"`),
+		}
+	} else if !legacy && searchprofile.EffectiveTargetRole(track) == searchprofile.TargetRoleCompetitor {
+		queries = []string{
+			pyStrip(`"` + coreSrc + `" ` + cityOr + ` official website`),
+			pyStrip(coreSrc + ` alternatives vendors official site`),
+			pyStrip(`"` + core + `" competitors ` + cityOr),
+		}
+	} else if !legacy {
+		queries = []string{
+			pyStrip(`"` + coreSrc + `" ` + orQuoted(cityOr) + ` official website`),
+			pyStrip(`"` + coreSrc + `" ` + orQuoted(cityOr) + ` about contact`),
+			pyStrip(core + " companies " + cityOr + " official site"),
+		}
 	} else {
-		queries = append(queries, j.query+" top firms "+marketDefault())
+		queries = []string{
+			j.query + " site:clutch.co",
+			j.query + " site:goodfirms.co",
+			"site:clutch.co " + core + " companies " + cityOr,
+			"site:goodfirms.co " + core + " companies " + cityOr,
+			j.query + " companies list " + marketDefault(),
+		}
+		if city != "" {
+			queries = append(queries, j.query+" top firms "+city, "site:justdial.com "+core+" "+city)
+		} else {
+			queries = append(queries, j.query+" top firms "+marketDefault())
+		}
 	}
 	for _, dq := range queries {
 		if ctx.Err() != nil {
@@ -234,9 +872,44 @@ func (j *job) searchDirectories(ctx context.Context) []*Lead {
 			if r.Href == "" || r.Title == "" {
 				continue
 			}
+			if !legacy && leadweb.IsJunkURL(r.Href) {
+				continue
+			}
 			domain := hostOf(r.Href)
+			if !legacy && (leadweb.MatchesDomainList(domain, track.ExclusionRules.ExcludedDomains) || leadweb.IsPlatformOrDirectoryDomain(domain)) {
+				continue
+			}
 			if anyIn(domain, directoryHosts) {
-				leads = append(leads, j.companiesFromDirectory(ctx, r.Href, domain, city)...)
+				leads = append(leads, j.companiesFromDirectoryForTrack(ctx, r.Href, domain, city, track)...)
+				continue
+			}
+			if !legacy {
+				company := searchprofile.ExtractEntityName(r.Title, r.Href, CompanyFromDomainExtended(domain), track)
+				if (strings.Contains(company, "...") || strings.Contains(company, "…") || runeLen(company) < 4) && !IsSkipDomain(domain) {
+					if page, ok := j.fetch(ctx, r.Href, 6*time.Second); ok {
+						id := leadweb.ExtractPageIdentity(page)
+						company = searchprofile.ExtractEntityName(firstNonEmpty(id.OrgName, id.Title, id.H1), r.Href, company, track)
+					}
+				}
+				cleanComp, exCity := searchprofile.CleanEntityCandidate(company, r.Href, "directory")
+				if cleanComp != "" {
+					company = cleanComp
+				}
+				if company == "" || runeLen(company) < 3 {
+					continue
+				}
+				leadCity := city
+				if leadCity == "" && exCity != "" {
+					leadCity = exCity
+				}
+				l := NewLead(Lead{Company: company, Website: r.Href, City: leadCity, Description: truncRunes(r.Body, 300),
+					Source: "directory"})
+				stampLeadProfile(l, track, j.query)
+				if ok, _ := ValidateLeadLight(l); !ok {
+					continue
+				}
+				leads = append(leads, l)
+				j.discovered("directories", "company", l.Company)
 				continue
 			}
 			company := ExtractBusinessName(r.Title)
@@ -263,6 +936,10 @@ type dirCard struct{ name, link string }
 // companiesFromDirectory is _extract_companies_from_directory: company cards of a Clutch,
 // GoodFirms or G2 listing page (generic card patterns as a fallback), at most 30 per page.
 func (j *job) companiesFromDirectory(ctx context.Context, url, domain, city string) []*Lead {
+	return j.companiesFromDirectoryForTrack(ctx, url, domain, city, nil)
+}
+
+func (j *job) companiesFromDirectoryForTrack(ctx context.Context, url, domain, city string, track *searchprofile.SearchProfile) []*Lead {
 	page, ok := j.fetch(ctx, url, 12*time.Second)
 	if !ok {
 		return nil
@@ -319,13 +996,52 @@ func (j *job) companiesFromDirectory(ctx context.Context, url, domain, city stri
 	var leads []*Lead
 	for _, c := range found {
 		name := CleanName(c.name)
+		site := c.link
+		srcURL := ""
+		exCity := ""
+		if track != nil && !track.IsLegacyDefault {
+			if cn, ec := searchprofile.CleanEntityCandidate(name, c.link, "directory"); cn != "" {
+				name, exCity = cn, ec
+			}
+			if site != "" && leadweb.IsPlatformOrDirectoryDomain(site) {
+				srcURL = site
+				site = ""
+			}
+		}
 		if name == "" || runeLen(name) < 3 {
 			continue
 		}
-		if ok, _ := ValidateLead(&Lead{Company: name}); !ok {
-			continue
+		leadCity := or(city, exCity)
+		l := NewLead(Lead{Company: name, Website: site, SourceURL: srcURL, City: leadCity, Source: "directory"})
+		if track != nil && !track.IsLegacyDefault {
+			stampLeadProfile(l, track, j.query)
+			if ok, _ := ValidateLeadLight(l); !ok {
+				continue
+			}
+			// Preserve directory card provenance until official website discovery/enrichment runs.
+			if l.Website == "" && l.SourceURL == "" {
+				l.SourceURL = url
+			}
+			if l.Website == "" && l.SourceURL != "" {
+				listingDom := leadweb.RegistrableDomain(l.SourceURL)
+				l.FieldProvenance = leadscore.StampIdentityAssessment(l.FieldProvenance, leadweb.IdentityAssessment{
+					OK:              false,
+					Reason:          "directory_listing_card",
+					Confidence:      leadweb.IdentityConfidenceLow,
+					Evidence:        []string{"directory_strategy_listing"},
+					SourceURL:       l.SourceURL,
+					SourceDomain:    listingDom,
+					ListingDomain:   listingDom,
+					WebsiteVerified: false,
+					DirectoryOnly:   true,
+				})
+			}
+		} else {
+			l.Specialization = j.query
+			if ok, _ := ValidateLead(l); !ok {
+				continue
+			}
 		}
-		l := NewLead(Lead{Company: name, Website: c.link, City: city, Specialization: j.query, Source: "directory"})
 		leads = append(leads, l)
 		j.discovered("directories", "company", l.Company)
 	}
@@ -337,20 +1053,57 @@ func (j *job) companiesFromDirectory(ctx context.Context, url, domain, city stri
 var followersRe = mustRx(`(?i)(\d[\d,]+)\s*(?:employees|followers)`)
 
 func (j *job) searchLinkedin(ctx context.Context) []*Lead {
+	var all []*Lead
+	for _, track := range j.activeTracks() {
+		if !trackAllowsStrategy(track, "linkedin") {
+			continue
+		}
+		all = append(all, j.searchLinkedinForTrack(ctx, track)...)
+	}
+	return all
+}
+
+func orQuoted(s string) string {
+	if s == "" {
+		return ""
+	}
+	return `"` + s + `"`
+}
+
+func (j *job) searchLinkedinForTrack(ctx context.Context, track *searchprofile.SearchProfile) []*Lead {
 	var leads []*Lead
-	city := GeoCity(j.query)
+	legacy := track == nil || track.IsLegacyDefault
+	city, geoToken, _ := trackGeoContext(track, j.query)
+	qText := j.query
+	if !legacy {
+		qText = or(track.ConciseQuery, j.query)
+	}
 	j.progress("linkedin", "🔗 Searching LinkedIn companies...")
-	second := `site:linkedin.com/company "` + j.query + `" ` + marketDefault()
-	if city != "" {
-		second = `site:linkedin.com/company "` + j.query + `" ` + city
+	second := `site:linkedin.com/company "` + qText + `" ` + marketDefault()
+	if !legacy {
+		second = pyStrip(`site:linkedin.com/company "` + qText + `" ` + geoToken)
+	} else if city != "" {
+		second = `site:linkedin.com/company "` + qText + `" ` + city
+	}
+	queries := []string{`site:linkedin.com/company "` + qText + `"`, second}
+	if !legacy && track.EffectiveEntityMode() == searchprofile.EntityEducationalInstitution {
+		c := or(city, geoToken)
+		queries = []string{
+			`site:linkedin.com/school "` + c + `" university OR college`,
+			`site:linkedin.com/company "` + c + `" "engineering college" OR "university" OR "institute of"`,
+		}
 	}
 	seen := map[string]bool{}
-	for _, lq := range []string{`site:linkedin.com/company "` + j.query + `"`, second} {
+	for _, lq := range queries {
 		if ctx.Err() != nil {
 			break
 		}
 		for _, r := range j.search(ctx, lq, 10) {
-			if !strings.Contains(r.Href, "/company/") {
+			if !legacy && track.EffectiveEntityMode() == searchprofile.EntityEducationalInstitution {
+				if !strings.Contains(r.Href, "/company/") && !strings.Contains(r.Href, "/school/") {
+					continue
+				}
+			} else if !strings.Contains(r.Href, "/company/") {
 				continue
 			}
 			path := strings.TrimRight(urlparse(r.Href).Path, "/")
@@ -371,8 +1124,28 @@ func (j *job) searchLinkedin(ctx context.Context) []*Lead {
 			if r.Body != "" {
 				desc = truncRunes(r.Body, 300)
 			}
-			l := NewLead(Lead{Company: name, City: or(city, cityDefault()), LinkedinURL: liURL, SourceURL: liURL,
-				CompanySize: size, Description: desc, Specialization: j.query, Source: "linkedin"})
+			spec := j.query
+			leadCity := or(city, cityDefault())
+			if !legacy {
+				name = searchprofile.ExtractEntityName(r.Title, "", name, track)
+				exCity := ""
+				if cn, ec := searchprofile.CleanEntityCandidate(name, liURL, "linkedin"); cn != "" {
+					name = cn
+					exCity = ec
+				} else {
+					exCity = ec
+				}
+				spec = ""
+				leadCity = exCity
+			}
+			l := NewLead(Lead{Company: name, City: leadCity, LinkedinURL: liURL, SourceURL: liURL,
+				CompanySize: size, Description: desc, Specialization: spec, Source: "linkedin"})
+			if !legacy {
+				stampLeadProfile(l, track, j.query)
+				if ok, _ := ValidateLeadLight(l); !ok {
+					continue
+				}
+			}
 			leads = append(leads, l)
 			j.discovered("linkedin", "company", l.Company, "linkedin", liURL)
 		}
@@ -386,30 +1159,142 @@ func (j *job) searchLinkedin(ctx context.Context) []*Lead {
 // ── job boards ──────────────────────────────────────────────────────────────
 
 var (
-	jobsSuffixRe    = mustRx(`-jobs?-?\d*$`)
-	careersSuffixRe = mustRx(`-careers?$`)
-	legalSuffixRe   = mustRx(`(?i)\s*(Pvt|Ltd|Private|Limited|India)\.?\s*$`)
-	jobBoardSkip    = setOf("naukri", "indeed", "jobs", "careers", "foundit", "hiring", "search", "results", "apply",
-		"login", "register", "salary")
+	jobsSuffixRe       = mustRx(`-jobs?-?\d*$`)
+	careersSuffixRe    = mustRx(`-careers?$`)
+	overviewSuffixRe   = mustRx(`-(?:overview|reviews?|salary|benefits)(?:-.*)?$`)
+	legalSuffixRe      = mustRx(`(?i)\s*(Pvt|Ltd|Private|Limited|India)\.?\s*$`)
+	naukriSearchPathRe = mustRx(`(?i)(?:-jobs(?:-in-|$)|/jobs-in-|vacanc|startup-jobs|fresher-jobs|walkin|recruitment-in-)`)
+	jobRoleWordRe      = mustRx(`(?i)\b(engineer|developer|manager|recruiter|analyst|scientist|architect|designer|director|head|lead|intern|specialist|consultant|executive|sales|sdr|bdr|marketing|product|opening|position|hire|hiring|job|jobs)\b`)
+	jobBoardSkip       = setOf("naukri", "indeed", "jobs", "careers", "foundit", "hiring", "search", "results", "apply",
+		"login", "register", "salary", "now", "top companies", "job posting website")
 )
+
+func extractEmployerFromJobResult(r leadweb.Hit, legacy bool) string {
+	if !legacy {
+		if r.Href != "" {
+			p := urlparse(r.Href)
+			path := strings.Trim(p.Path, "/")
+			lowPath := strings.ToLower(path)
+			switch {
+			case strings.Contains(p.Netloc, "indeed") && strings.Contains(lowPath, "/cmp/"):
+				idx := strings.Index(lowPath, "/cmp/")
+				slug := strings.Split(path[idx+5:], "/")[0]
+				return titleSlug(slug)
+			case strings.Contains(p.Netloc, "wellfound") && strings.Contains(lowPath, "/company/"):
+				idx := strings.Index(lowPath, "/company/")
+				slug := strings.Split(path[idx+9:], "/")[0]
+				return titleSlug(slug)
+			case strings.Contains(p.Netloc, "naukri") && !naukriSearchPathRe.Match("/"+lowPath):
+				parts := strings.Split(path, "/")
+				if len(parts) > 0 && (strings.Contains(lowPath, "-overview") || (len(parts) >= 2 && strings.EqualFold(parts[0], "companies"))) {
+					slug := overviewSuffixRe.Sub(parts[len(parts)-1], "")
+					return titleSlug(slug)
+				}
+			}
+		}
+		// Only extract from job title when an explicit "<Role> at <Company>" or "<Company> Careers" pattern matches.
+		t := pyStrip(strings.Split(strings.Split(r.Title, " - ")[0], " | ")[0])
+		lowT := strings.ToLower(t)
+		if idx := strings.LastIndex(lowT, " at "); idx > 3 {
+			left := t[:idx]
+			if jobRoleWordRe.Match(left) {
+				cand := pyStrip(t[idx+4:])
+				cand = pyStrip(legalSuffixRe.Sub(cand, ""))
+				if clean, _ := searchprofile.CleanEntityCandidate(cand, r.Href, "job_board"); clean != "" {
+					return clean
+				}
+				return cand
+			}
+		}
+		if strings.Contains(lowT, " careers") || strings.Contains(lowT, " hiring") {
+			if !strings.HasPrefix(lowT, "see ") && !strings.HasPrefix(lowT, "top ") && !regexpContainsLeadingDigit(lowT) {
+				cand := strings.Split(strings.Split(t, " Careers")[0], " Hiring")[0]
+				cand = pyStrip(legalSuffixRe.Sub(cand, ""))
+				if clean, _ := searchprofile.CleanEntityCandidate(cand, r.Href, "job_board"); clean != "" {
+					return clean
+				}
+				return cand
+			}
+		}
+		return ""
+	}
+	name := ""
+	if r.Href != "" {
+		p := urlparse(r.Href)
+		path := strings.Trim(p.Path, "/")
+		switch {
+		case strings.Contains(p.Netloc, "naukri"):
+			slug := ""
+			if path != "" {
+				parts := strings.Split(path, "/")
+				slug = parts[len(parts)-1]
+			}
+			slug = jobsSuffixRe.Sub(slug, "")
+			slug = careersSuffixRe.Sub(slug, "")
+			name = titleSlug(slug)
+		case strings.Contains(p.Netloc, "indeed") && strings.Contains(path, "/cmp/"):
+			parts := strings.Split(path, "/cmp/")
+			name = titleSlug(strings.Split(parts[len(parts)-1], "/")[0])
+		}
+	}
+	if name == "" || runeLen(name) < 3 {
+		name = strings.Split(strings.Split(strings.Split(r.Title, " Jobs")[0], " Careers")[0], " Hiring")[0]
+		name = pyStrip(strings.Split(strings.Split(name, " - ")[0], " | ")[0])
+		name = pyStrip(legalSuffixRe.Sub(name, ""))
+	}
+	return name
+}
+
+func regexpContainsLeadingDigit(s string) bool {
+	s = strings.TrimSpace(s)
+	return s != "" && s[0] >= '0' && s[0] <= '9'
+}
 
 func titleSlug(slug string) string { return pyStrip(pyTitle(strings.ReplaceAll(slug, "-", " "))) }
 
 func (j *job) searchJobBoards(ctx context.Context) []*Lead {
+	var all []*Lead
+	for _, track := range j.activeTracks() {
+		if !trackAllowsStrategy(track, "job_boards") {
+			continue
+		}
+		all = append(all, j.searchJobBoardsForTrack(ctx, track)...)
+	}
+	return all
+}
+
+func (j *job) searchJobBoardsForTrack(ctx context.Context, track *searchprofile.SearchProfile) []*Lead {
 	var leads []*Lead
-	city := GeoCity(j.query)
+	legacy := track == nil || track.IsLegacyDefault
+	city, geoToken, region := trackGeoContext(track, j.query)
+	coreSrc := j.query
+	if !legacy {
+		coreSrc = or(track.ConciseQuery, j.query)
+	}
 	j.progress("job_boards", "💼 Searching job boards for employers...")
-	core := pyLower(j.query)
+	core := pyLower(coreSrc)
 	if city != "" {
 		core = pyStrip(strings.ReplaceAll(strings.ReplaceAll(core, pyLower(city), ""), " in ", " "))
 	}
 	c := or(city, cityDefault())
-	queries := []string{
-		"site:naukri.com " + core + " jobs " + c,
-		"site:indeed.com " + core + " company " + c,
-		"naukri.com " + core + " employer " + c,
-		core + " hiring " + c + " company",
-		"site:foundit.in " + core + " " + c,
+	if !legacy {
+		c = geoToken
+	}
+	var queries []string
+	if legacy || isIndiaRegion(region, c) {
+		queries = []string{
+			pyStrip("site:naukri.com " + core + " jobs " + c),
+			pyStrip("site:indeed.com " + core + " company " + c),
+			pyStrip("naukri.com " + core + " employer " + c),
+			pyStrip(core + " hiring " + c + " company"),
+			pyStrip("site:foundit.in " + core + " " + c),
+		}
+	} else {
+		queries = []string{
+			pyStrip("site:indeed.com/cmp " + core + " " + c),
+			pyStrip("site:wellfound.com/company " + core + " " + c),
+			pyStrip(core + " careers " + c + " company"),
+		}
 	}
 	seen := map[string]bool{}
 	for _, bq := range queries {
@@ -417,30 +1302,7 @@ func (j *job) searchJobBoards(ctx context.Context) []*Lead {
 			break
 		}
 		for _, r := range j.search(ctx, bq, 10) {
-			name := ""
-			if r.Href != "" {
-				p := urlparse(r.Href)
-				path := strings.Trim(p.Path, "/")
-				switch {
-				case strings.Contains(p.Netloc, "naukri"):
-					slug := ""
-					if path != "" {
-						parts := strings.Split(path, "/")
-						slug = parts[len(parts)-1]
-					}
-					slug = jobsSuffixRe.Sub(slug, "")
-					slug = careersSuffixRe.Sub(slug, "")
-					name = titleSlug(slug)
-				case strings.Contains(p.Netloc, "indeed") && strings.Contains(path, "/cmp/"):
-					parts := strings.Split(path, "/cmp/")
-					name = titleSlug(strings.Split(parts[len(parts)-1], "/")[0])
-				}
-			}
-			if name == "" || runeLen(name) < 3 {
-				name = strings.Split(strings.Split(strings.Split(r.Title, " Jobs")[0], " Careers")[0], " Hiring")[0]
-				name = pyStrip(strings.Split(strings.Split(name, " - ")[0], " | ")[0])
-				name = pyStrip(legalSuffixRe.Sub(name, ""))
-			}
+			name := extractEmployerFromJobResult(r, legacy)
 			if name == "" || runeLen(name) < 3 {
 				continue
 			}
@@ -448,13 +1310,29 @@ func (j *job) searchJobBoards(ctx context.Context) []*Lead {
 			if jobBoardSkip[low] || seen[low] {
 				continue
 			}
-			seen[low] = true
 			desc := ""
 			if r.Body != "" {
 				desc = truncRunes(r.Body, 200)
 			}
-			l := NewLead(Lead{Company: name, City: c, CompanySize: ExtractSize(r.Body), Specialization: j.query,
+			spec := j.query
+			leadCity := c
+			srcURL := ""
+			if !legacy {
+				spec = ""
+				leadCity = ""
+				srcURL = r.Href
+			}
+			l := NewLead(Lead{Company: name, City: leadCity, SourceURL: srcURL, CompanySize: ExtractSize(r.Body), Specialization: spec,
 				Description: desc, Source: "job_board"})
+			if !legacy {
+				l.Company = searchprofile.ExtractEntityName(name, "", name, track)
+				l.HiringSignals = "Active hiring observed on job board"
+				stampLeadProfile(l, track, j.query)
+				if ok, _ := ValidateLeadLight(l); !ok {
+					continue
+				}
+			}
+			seen[low] = true
 			leads = append(leads, l)
 			j.discovered("job_boards", "company", l.Company)
 		}
@@ -478,19 +1356,53 @@ var (
 )
 
 func (j *job) searchReviewSites(ctx context.Context) []*Lead {
+	var all []*Lead
+	for _, track := range j.activeTracks() {
+		if !trackAllowsStrategy(track, "review_sites") {
+			continue
+		}
+		all = append(all, j.searchReviewSitesForTrack(ctx, track)...)
+	}
+	return all
+}
+
+func (j *job) searchReviewSitesForTrack(ctx context.Context, track *searchprofile.SearchProfile) []*Lead {
 	var leads []*Lead
-	city := GeoCity(j.query)
+	legacy := track == nil || track.IsLegacyDefault
+	city, geoToken, region := trackGeoContext(track, j.query)
+	coreSrc := j.query
+	if !legacy {
+		coreSrc = or(track.ConciseQuery, j.query)
+	}
 	j.progress("review_sites", "⭐ Searching review sites...")
-	core := pyLower(j.query)
+	core := pyLower(coreSrc)
 	if city != "" {
 		core = pyStrip(strings.ReplaceAll(strings.ReplaceAll(core, pyLower(city), ""), " in ", " "))
 	}
 	c := or(city, cityDefault())
-	queries := []string{
-		"site:ambitionbox.com " + core + " " + c + " reviews",
-		"ambitionbox.com " + core + " company reviews " + c,
-		"site:glassdoor.co.in " + core + " " + c,
-		core + " company reviews " + c,
+	if !legacy {
+		c = geoToken
+	}
+	var queries []string
+	if !legacy && track.EffectiveEntityMode() == searchprofile.EntityEducationalInstitution {
+		queries = []string{
+			pyStrip("site:ambitionbox.com/overview/ " + core + " " + c),
+			pyStrip("site:ambitionbox.com/reviews/ " + core + " " + c),
+			pyStrip("site:glassdoor.co.in/Reviews/ " + core + " " + c),
+		}
+	} else if legacy || isIndiaRegion(region, c) {
+		queries = []string{
+			pyStrip("site:ambitionbox.com " + core + " " + c + " reviews"),
+			pyStrip("ambitionbox.com " + core + " company reviews " + c),
+			pyStrip("site:glassdoor.co.in " + core + " " + c),
+			pyStrip(core + " company reviews " + c),
+		}
+	} else {
+		queries = []string{
+			pyStrip("site:glassdoor.com/Overview " + core + " " + c),
+			pyStrip("site:g2.com/products " + core + " reviews"),
+			pyStrip(core + " company reviews " + c),
+		}
 	}
 	seen := map[string]bool{}
 	for _, rq := range queries {
@@ -502,19 +1414,47 @@ func (j *job) searchReviewSites(ctx context.Context) []*Lead {
 			if r.Href != "" {
 				p := urlparse(r.Href)
 				path := strings.Trim(p.Path, "/")
+				lowPath := strings.ToLower(path)
 				switch {
-				case strings.Contains(p.Netloc, "ambitionbox") && strings.Contains(path, "/reviews/"):
+				case !legacy && strings.Contains(p.Netloc, "ambitionbox"):
+					for _, seg := range []string{"/reviews/", "/overview/", "/salary/", "/benefits/"} {
+						if idx := strings.Index("/"+lowPath, seg); idx >= 0 {
+							rest := strings.Split(path[idx+len(seg)-1:], "/")[0]
+							rest = reviewSuffixRe.Sub(rest, "")
+							rest = overviewSuffixRe.Sub(rest, "")
+							name = titleSlug(rest)
+							break
+						}
+					}
+				case legacy && strings.Contains(p.Netloc, "ambitionbox") && strings.Contains(path, "/reviews/"):
 					parts := strings.Split(path, "/reviews/")
 					name = titleSlug(reviewSuffixRe.Sub(strings.Split(parts[len(parts)-1], "/")[0], ""))
-				case strings.Contains(p.Netloc, "glassdoor") && strings.Contains(path, "/Reviews/"):
+				case !legacy && strings.Contains(p.Netloc, "glassdoor"):
+					if idx := strings.Index("/"+lowPath, "/reviews/"); idx >= 0 {
+						rest := strings.Split(path[idx+8:], "/")[0]
+						name = titleSlug(glassdoorSuffixRe.Sub(rest, ""))
+					} else if idx := strings.Index("/"+lowPath, "/overview/working-at-"); idx >= 0 {
+						rest := strings.Split(path[idx+20:], "-ei_")[0]
+						name = titleSlug(rest)
+					}
+				case legacy && strings.Contains(p.Netloc, "glassdoor") && strings.Contains(path, "/Reviews/"):
 					parts := strings.Split(path, "/Reviews/")
 					name = titleSlug(glassdoorSuffixRe.Sub(strings.Split(parts[len(parts)-1], "/")[0], ""))
+				case !legacy && strings.Contains(p.Netloc, "g2.com") && strings.Contains(lowPath, "/products/"):
+					idx := strings.Index(lowPath, "/products/")
+					slug := strings.Split(path[idx+10:], "/")[0]
+					name = titleSlug(slug)
 				}
 			}
 			if name == "" || runeLen(name) < 3 {
 				name = strings.Split(strings.Split(r.Title, " Reviews")[0], " Review")[0]
 				name = pyStrip(strings.Split(strings.Split(name, " | ")[0], " - ")[0])
 				name = pyStrip(legalSuffixRe.Sub(name, ""))
+			}
+			if !legacy {
+				if cn, _ := searchprofile.CleanEntityCandidate(name, r.Href, "review_site"); cn != "" {
+					name = cn
+				}
 			}
 			if name == "" || runeLen(name) < 3 {
 				continue
@@ -533,10 +1473,12 @@ func (j *job) searchReviewSites(ctx context.Context) []*Lead {
 			if listing || anyIn(low, listingKeywords) {
 				continue
 			}
-			if ok, _ := ValidateLeadLight(&Lead{Company: name}); !ok {
-				continue
+			if !legacy {
+				name = searchprofile.ExtractEntityName(name, "", name, track)
+				if cn, _ := searchprofile.CleanEntityCandidate(name, r.Href, "review_site"); cn != "" {
+					name = cn
+				}
 			}
-			seen[low] = true
 			rating := ""
 			if m := ratingRe.Find(r.Body); m != nil {
 				rating = m[1]
@@ -548,8 +1490,27 @@ func (j *job) searchReviewSites(ctx context.Context) []*Lead {
 			if r.Href != "" {
 				notes = "Review profile: " + r.Href
 			}
-			l := NewLead(Lead{Company: name, City: c, CompanySize: ExtractSize(r.Body), GlassdoorRating: rating,
-				Specialization: j.query, Description: desc, Notes: notes, Source: "review_site"})
+			spec := j.query
+			valWeb := r.Href
+			leadCity := c
+			srcURL := ""
+			if !legacy {
+				spec = ""
+				valWeb = "" // r.Href is review platform URL, not entity official website
+				leadCity = ""
+				srcURL = r.Href
+			}
+			l := NewLead(Lead{Company: name, SourceURL: srcURL, City: leadCity, CompanySize: ExtractSize(r.Body), GlassdoorRating: rating,
+				Specialization: spec, Description: desc, Notes: notes, Source: "review_site"})
+			if !legacy {
+				stampLeadProfile(l, track, j.query)
+				if ok, _ := ValidateLeadLight(&Lead{Company: name, Website: valWeb, Description: desc, SearchProfile: track}); !ok {
+					continue
+				}
+			} else if ok, _ := ValidateLeadLight(&Lead{Company: name, Specialization: j.query, Website: valWeb}); !ok {
+				continue
+			}
+			seen[low] = true
 			leads = append(leads, l)
 			j.discovered("review_sites", "company", l.Company, "rating", rating)
 		}
@@ -567,9 +1528,33 @@ var registryOverlap = setOf("clutch", "goodfirms", "ambitionbox", "linkedin_comp
 const registryBatch = 10
 
 func (j *job) searchRegistrySources(ctx context.Context) []*Lead {
+	var all []*Lead
+	for _, track := range j.activeTracks() {
+		if !trackAllowsStrategy(track, "registry_sources") {
+			continue
+		}
+		all = append(all, j.searchRegistrySourcesForTrack(ctx, track)...)
+	}
+	return all
+}
+
+func (j *job) searchRegistrySourcesForTrack(ctx context.Context, track *searchprofile.SearchProfile) []*Lead {
 	var leads []*Lead
-	city := GeoCity(j.query)
-	region := DetectRegion(j.query, city)
+	// Controlled reference-list / registry seeds from intent_details (generic CSV/JSON path).
+	if seeds := j.referenceListSeedsFromJobIntent(); len(seeds) > 0 {
+		for _, l := range seeds {
+			stampLeadProfile(l, track, j.query)
+		}
+		leads = append(leads, seeds...)
+		j.progress("registry_sources", fmt.Sprintf("📋 Injected %d reference-list seed(s)", len(seeds)))
+	}
+	legacy := track == nil || track.IsLegacyDefault
+	city, _, region := trackGeoContext(track, j.query)
+	if legacy {
+		region = DetectRegion(j.query, city)
+	} else if region == "uk" {
+		region = "eu"
+	}
 	sources := AllSources(region, true)
 	if region != "global" {
 		names := map[string]bool{}
@@ -585,6 +1570,14 @@ func (j *job) searchRegistrySources(ctx context.Context) []*Lead {
 	var kept []Source
 	for _, s := range sources {
 		if !registryOverlap[s.Name] && j.r.Sources.Enabled(ctx, s.Name) {
+			if !legacy {
+				if !track.AllowsSource(s.Name, s.Category) {
+					continue
+				}
+				if leadweb.MatchesDomainList(s.Site(), track.ExclusionRules.ExcludedDomains) {
+					continue
+				}
+			}
 			kept = append(kept, s)
 		}
 	}
@@ -636,7 +1629,7 @@ func (j *job) searchRegistrySources(ctx context.Context) []*Lead {
 		results := make([][]*Lead, len(batch))
 		var wg sync.WaitGroup
 		for i, s := range batch {
-			goSafe(&wg, "registry source "+s.Name, func() { results[i] = j.searchSource(ctx, s, city) }, func(err error) {
+			goSafe(&wg, "registry source "+s.Name, func() { results[i] = j.searchSourceForTrack(ctx, s, city, track) }, func(err error) {
 				results[i] = nil
 				j.progress("registry_sources", fmt.Sprintf("⚠️ %s failed: %v", s.Label, err))
 			})
@@ -687,8 +1680,21 @@ func stableByPriority(ss []Source) {
 
 // searchSource is _search_single_source: one query per source.
 func (j *job) searchSource(ctx context.Context, s Source, city string) []*Lead {
+	return j.searchSourceForTrack(ctx, s, city, nil)
+}
+
+func (j *job) searchSourceForTrack(ctx context.Context, s Source, city string, track *searchprofile.SearchProfile) []*Lead {
 	var out []*Lead
-	qs := BuildQueries(s, j.query, city)
+	legacy := track == nil || track.IsLegacyDefault
+	qForBuild := j.query
+	searchCity := city
+	if !legacy {
+		qForBuild = or(track.ConciseQuery, j.query)
+		if searchCity == "" && len(track.Geography.States) > 0 {
+			searchCity = track.Geography.States[0]
+		}
+	}
+	qs := BuildQueries(s, qForBuild, searchCity)
 	if len(qs) == 0 {
 		return nil
 	}
@@ -698,35 +1704,108 @@ func (j *job) searchSource(ctx context.Context, s Source, city string) []*Lead {
 			continue
 		}
 		domain := hostOf(r.Href)
+		if legacy {
+			company := ""
+			switch {
+			case site != "" && !strings.Contains(domain, site):
+				company = CompanyFromDomainExtended(domain)
+			case site == "":
+				if !IsSkipDomain(domain) {
+					company = CompanyFromDomainExtended(domain)
+				}
+			}
+			if (company == "" || runeLen(company) < 3) && !(s.ExtractFromListing && site != "" && strings.Contains(domain, site)) {
+				company = ExtractBusinessName(r.Title)
+			}
+			if company == "" || runeLen(company) < 3 {
+				continue
+			}
+			if ok, _ := ValidateLeadLight(&Lead{Company: company}); !ok {
+				continue
+			}
+			l := NewLead(Lead{Company: company, Website: r.Href, City: city, Description: truncRunes(r.Body, 300),
+				Source: "registry:" + s.Name, Specialization: j.query})
+			if e := leadweb.EmailsFromHTML(r.Body); len(e) > 0 {
+				l.Email = e[0]
+			}
+			if p := leadweb.PhonesFromHTML(r.Body); len(p) > 0 {
+				l.Phone = p[0]
+			}
+			out = append(out, l)
+			continue
+		}
+		if leadweb.MatchesDomainList(domain, track.ExclusionRules.ExcludedDomains) {
+			continue
+		}
 		company, website := "", ""
+		onAggregator := site != "" && strings.Contains(domain, site)
+		isPlatform := leadweb.IsPlatformOrDirectoryDomain(domain)
+		// Reject job-board/editorial listicle links even when the host domain isn't the query's site: domain.
+		if s.Category == "jobs" || strings.Contains(strings.ToLower(urlparse(r.Href).Path), "/jobs") || strings.Contains(strings.ToLower(urlparse(r.Href).Path), "/vacancies") {
+			titleHead := strings.Split(strings.Split(r.Title, " | ")[0], " - ")[0]
+			if okTitle, _ := searchprofile.ValidateEntityCandidate(titleHead, r.Href, r.Body, track); !okTitle {
+				continue
+			}
+		}
 		switch {
-		case site != "" && !strings.Contains(domain, site):
+		case site != "" && !strings.Contains(domain, site) && !isPlatform:
 			company, website = CompanyFromDomainExtended(domain), r.Href
 		case site == "":
-			if !IsSkipDomain(domain) {
+			if !IsSkipDomain(domain) && !isPlatform {
 				company, website = CompanyFromDomainExtended(domain), r.Href
 			}
 		}
-		onAggregator := site != "" && strings.Contains(domain, site)
-		if (company == "" || runeLen(company) < 3) && !(s.ExtractFromListing && onAggregator) {
-			company = ExtractBusinessName(r.Title)
+		if onAggregator || isPlatform || company == "" || runeLen(company) < 3 {
+			company = searchprofile.ExtractEntityName(r.Title, website, company, track)
+		}
+		cleanComp, exCity := searchprofile.CleanEntityCandidate(company, r.Href, "registry:"+s.Name)
+		if cleanComp != "" {
+			company = cleanComp
 		}
 		if company == "" || runeLen(company) < 3 {
 			continue
 		}
-		if ok, _ := ValidateLeadLight(&Lead{Company: company}); !ok {
-			continue
-		}
-		if website == "" && (site == "" || !strings.Contains(domain, site)) {
+		if website == "" && !onAggregator && !isPlatform && (site == "" || !strings.Contains(domain, site)) {
 			website = r.Href
 		}
-		l := NewLead(Lead{Company: company, Website: website, City: city, Description: truncRunes(r.Body, 300),
-			Source: "registry:" + s.Name, Specialization: j.query})
-		if e := leadweb.EmailsFromHTML(r.Body); len(e) > 0 {
-			l.Email = e[0]
+		if website != "" && track.EffectiveEntityMode() != searchprofile.EntityEducationalInstitution &&
+			!hasGovKeyword(track.RawPrompt) && leadweb.IsGovOrAcademicDomain(website) {
+			website = ""
 		}
-		if p := leadweb.PhonesFromHTML(r.Body); len(p) > 0 {
-			l.Phone = p[0]
+		srcURL := ""
+		if website == "" {
+			srcURL = r.Href
+		}
+		// Never populate City from the search parameter; use only location extracted from listing/source evidence.
+		leadCity := exCity
+		l := NewLead(Lead{Company: company, Website: website, SourceURL: srcURL, City: leadCity, Description: truncRunes(r.Body, 300),
+			Source: "registry:" + s.Name})
+		stampLeadProfile(l, track, j.query)
+		if ok, _ := ValidateLeadLight(l); !ok {
+			continue
+		}
+		if e := leadweb.EmailsFromHTML(r.Body); len(e) > 0 {
+			for _, cand := range e {
+				eDom := emailDomain(cand)
+				if (onAggregator || isPlatform) && (leadweb.IsPlatformOrDirectoryDomain(eDom) || leadweb.SameOrganizationDomain(eDom, domain) || leadweb.IsGenericSystemEmail(cand)) {
+					continue
+				}
+				l.Email = cand
+				cleanEmailForProfile(l, track)
+				if l.Email != "" {
+					if l.EmailConfidence == "" {
+						l.EmailConfidence = "unverified"
+						l.EmailProvider = "directory_unverified"
+					}
+					break
+				}
+			}
+		}
+		if legacy || (!onAggregator && !isPlatform) {
+			if p := leadweb.PhonesFromHTML(r.Body); len(p) > 0 {
+				l.Phone = p[0]
+				l.PhoneProvider = "directory_unverified"
+			}
 		}
 		out = append(out, l)
 	}

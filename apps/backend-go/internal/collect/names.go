@@ -1,10 +1,13 @@
 package collect
 
 import (
+	"context"
+	"html"
 	"strconv"
 	"strings"
 
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/leadweb"
+	"github.com/debpalash/OpenGTM/apps/backend-go/internal/searchprofile"
 )
 
 // The JobRunner helpers (job_runner.py), byte-for-byte on the recorded vectors.
@@ -64,7 +67,7 @@ var (
 	indianKeywords = []string{"india", "indian", "pvt ltd", "private limited", "nse", "bse"}
 	usCities       = []string{"new york", "los angeles", "chicago", "houston", "phoenix", "philadelphia", "san antonio",
 		"san diego", "dallas", "san jose", "austin", "seattle", "denver", "boston", "nashville", "portland",
-		"las vegas", "atlanta", "miami", "san francisco", "charlotte", "minneapolis"}
+		"las vegas", "atlanta", "miami", "san francisco", "charlotte", "minneapolis", "louisville", "des moines", "oklahoma city"}
 	euKeywords = []string{"london", "berlin", "paris", "amsterdam", "munich", "barcelona", "europe", "uk", "germany",
 		"france"}
 )
@@ -121,18 +124,188 @@ func ExtractSize(text string) string {
 
 // ExpandQuery is _expand_query: up to four search variations of the query.
 func ExpandQuery(query string) []string {
+	return ExpandQueryForProfile(query, nil)
+}
+
+// ExpandQueryForProfile generates targeted discovery variations tailored to a SearchProfile
+// while preserving exact legacy non-profile behavior for recorded vector tests.
+func ExpandQueryForProfile(query string, p *searchprofile.SearchProfile) []string {
+	if p != nil && !p.IsLegacyDefault {
+		city := ""
+		if len(p.Geography.Cities) > 0 {
+			city = p.Geography.Cities[0]
+		} else {
+			city = ExtractCity(query)
+		}
+		geoToken := ""
+		switch {
+		case city != "":
+			geoToken = city
+		case len(p.Geography.Countries) > 0:
+			geoToken = p.Geography.Countries[0]
+		case strings.EqualFold(p.Geography.Region, "eu"):
+			geoToken = "Europe"
+		case strings.EqualFold(p.Geography.Region, "us"):
+			geoToken = "United States"
+		case strings.EqualFold(p.Geography.Region, "uk"):
+			geoToken = "United Kingdom"
+		case strings.EqualFold(p.Geography.Region, "global"):
+			geoToken = ""
+		default:
+			geoToken = cityDefault()
+		}
+		withGeo := func(prefix string) string {
+			if geoToken == "" {
+				return pyStrip(prefix)
+			}
+			return pyStrip(prefix + " " + geoToken)
+		}
+		cq := or(p.ConciseQuery, query)
+		if p.EffectiveEntityMode() == searchprofile.EntityEducationalInstitution {
+			cBase := pyStrip(strings.ReplaceAll(pyLower(cq), pyLower(geoToken), ""))
+			if cBase == "" {
+				cBase = "engineering colleges universities"
+			}
+			if city == "" && strings.EqualFold(geoToken, "India") {
+				return []string{
+					cq,
+					withGeo("deemed private universities colleges"),
+					"site:.ac.in OR site:.edu.in universities colleges Delhi",
+					"site:.ac.in OR site:.edu.in universities colleges Bangalore",
+					"site:.ac.in OR site:.edu.in universities colleges Mumbai",
+					"site:.ac.in OR site:.edu.in universities colleges Pune",
+				}
+			}
+			return []string{
+				cq,
+				withGeo(cBase + " official website"),
+				withGeo("site:.ac.in OR site:.edu.in " + cBase),
+				withGeo("deemed private universities colleges"),
+			}
+		}
+		if searchprofile.EffectiveTargetRole(p) == searchprofile.TargetRoleInvestor {
+			stage := "seed venture capital"
+			if len(p.InvestmentStage) > 0 {
+				stage = strings.Join(p.InvestmentStage, " OR ")
+			}
+			ind := strings.Join(p.TargetIndustries, " ")
+			if ind == "" {
+				ind = "startup investors"
+			}
+			// Autonomous investor: prefer approved QueryTemplates + thesis/sector/stage/geo
+			// expansions; never fall back to customer product phrasing.
+			if strings.EqualFold(strings.TrimSpace(p.DiscoveryMode), "autonomous") {
+				out := make([]string, 0, 5)
+				addQ := func(s string) {
+					s = pyStrip(s)
+					if s == "" {
+						return
+					}
+					for _, e := range out {
+						if strings.EqualFold(e, s) {
+							return
+						}
+					}
+					out = append(out, s)
+				}
+				addQ(cq)
+				for _, tmpl := range p.SourcePreferences.QueryTemplates {
+					addQ(tmpl)
+					if len(out) >= 4 {
+						break
+					}
+				}
+				if len(out) < 4 {
+					addQ(withGeo(stage + " venture capital funds " + ind))
+				}
+				if len(out) < 4 {
+					addQ(withGeo("angel syndicate OR micro vc " + ind + " " + stage))
+				}
+				if len(out) < 2 {
+					addQ(withGeo(stage + " investors " + ind))
+				}
+				return out
+			}
+			return []string{
+				cq,
+				withGeo(stage + " venture capital funds " + ind),
+				"venture capital portfolio Thesis " + cq,
+				"angel syndicate OR micro vc " + cq,
+			}
+		}
+		if searchprofile.EffectiveTargetRole(p) == searchprofile.TargetRoleCompetitor {
+			return []string{
+				cq,
+				withGeo(cq + " official website"),
+				withGeo(cq + " alternatives companies"),
+				withGeo(cq + " product pricing"),
+			}
+		}
+		if p.TargetRoleLabel() == searchprofile.TargetRolePartner {
+			return []string{
+				cq,
+				withGeo(cq + " system integrator partner"),
+				withGeo(cq + " official website contact"),
+				withGeo(cq + " implementation consulting"),
+			}
+		}
+		// Autonomous customer: prefer synthesized QueryTemplates; avoid careers/team
+		// expansions that pull vendor/employer chrome rather than buyer institutions.
+		if strings.EqualFold(strings.TrimSpace(p.DiscoveryMode), "autonomous") {
+			out := make([]string, 0, 5)
+			addQ := func(s string) {
+				s = pyStrip(s)
+				if s == "" {
+					return
+				}
+				for _, e := range out {
+					if strings.EqualFold(e, s) {
+						return
+					}
+				}
+				out = append(out, s)
+			}
+			addQ(cq)
+			for _, tmpl := range p.SourcePreferences.QueryTemplates {
+				addQ(tmpl)
+				if len(out) >= 4 {
+					break
+				}
+			}
+			if len(out) < 2 {
+				addQ(withGeo(cq + " official website"))
+				addQ(withGeo(cq + " contact admissions"))
+			}
+			return out
+		}
+		return []string{
+			cq,
+			withGeo(cq + " official website"),
+			withGeo(cq + " companies contact about"),
+			withGeo(cq + " careers OR team"),
+		}
+	}
 	city := ExtractCity(query)
 	base := pyLower(query)
 	if city != "" {
 		base = pyStrip(strings.ReplaceAll(base, pyLower(city), ""))
 	}
-	or := func(s, d string) string {
+	orFn := func(s, d string) string {
 		if s == "" {
 			return d
 		}
 		return s
 	}
 	out := []string{query}
+	if IsEducationQuery(query) {
+		c := orFn(city, cityDefault())
+		out = append(out,
+			base+" colleges official website "+c,
+			"site:.ac.in OR site:.edu.in "+base+" "+c,
+			"deemed private universities "+base+" "+c,
+		)
+		return out
+	}
 	for _, s := range []string{"companies", "agencies", "firms", "consultancies"} {
 		if !strings.Contains(base, s) {
 			q := base + " " + s
@@ -143,11 +316,18 @@ func ExpandQuery(query string) []string {
 			break
 		}
 	}
-	out = append(out, "top "+base+" "+or(city, cityDefault()), base+" list "+or(city, cityDefault())+" 2024")
+	out = append(out, "top "+base+" "+orFn(city, cityDefault()), base+" list "+orFn(city, cityDefault())+" 2024")
 	if len(out) > 4 {
 		out = out[:4]
 	}
 	return out
+}
+
+func countryFirst(xs []string) string {
+	if len(xs) > 0 {
+		return xs[0]
+	}
+	return ""
 }
 
 var (
@@ -188,12 +368,18 @@ func ExtractBusinessName(title string) string {
 var noiseWords = []string{"Reviews", "Company Profile", "LinkedIn", "Glassdoor", "Clutch.co", "GoodFirms", "Careers",
 	"Jobs", "Hiring", "| Clutch", "| GoodFirms", "Company", "Profile"}
 
+var reLeadingCompanyProfileFundingName = mustRx(`(?i)^company\s+profile\s*(?:&|and)\s*funding\s*`)
+
 // CleanName is _clean_name.
 func CleanName(name string) string {
+	name = html.UnescapeString(name)
+	if stripped := strings.TrimSpace(reLeadingCompanyProfileFundingName.Sub(name, "")); stripped != "" && stripped != name {
+		name = stripped
+	}
 	for _, n := range noiseWords {
 		name = strings.ReplaceAll(name, n, "")
 	}
-	return truncRunes(pyStrip(name), 80)
+	return truncRunes(leadweb.CleanTitleSegment(pyStrip(name)), 80)
 }
 
 var (
@@ -262,9 +448,10 @@ func IsSkipDomain(domain string) bool { return leadweb.IsSkipDomain(domain) }
 // marketTlds are the European ccTLDs the legacy TLD list misses. Stripping them
 // is opt-in via CompanyFromDomainExtended: the recorded vectors pin the legacy
 // behaviour of CompanyFromDomain (e.g. "cafe-münchen.de" -> "Cafe München.De").
-var marketTlds = []string{".co.uk", ".nl", ".de", ".uk", ".fr", ".be", ".eu", ".ie", ".at", ".pl", ".es", ".it", ".se", ".dk"}
+var marketTlds = []string{".co.uk", ".nl", ".de", ".uk", ".fr", ".be", ".eu", ".ie", ".at", ".pl", ".es", ".it", ".se", ".dk",
+	".ac.in", ".edu.in", ".org.in", ".res.in", ".gov.in", ".co.in", ".net.in"}
 
-// CompanyFromDomainExtended is CompanyFromDomain with the European ccTLDs
+// CompanyFromDomainExtended is CompanyFromDomain with ccTLDs
 // stripped first, so a tuv.nl lead is named "Tuv", not "Tuv.Nl".
 func CompanyFromDomainExtended(domain string) string {
 	d := strings.TrimPrefix(domain, "www.")
@@ -275,4 +462,122 @@ func CompanyFromDomainExtended(domain string) string {
 		}
 	}
 	return CompanyFromDomain(d)
+}
+
+// IsEducationQuery reports whether a query dynamically resolves to the higher-education
+// buyer profile (and is NOT seeking investors/VCs or non-education businesses).
+func IsEducationQuery(query string) bool {
+	p := searchprofile.AnalyzePrompt(context.Background(), query, nil)
+	return p != nil && !p.IsLegacyDefault && p.EffectiveEntityMode() == searchprofile.EntityEducationalInstitution
+}
+
+// EduEntityVerdict delegates to the shared higher-education validator in leadweb/searchprofile.
+func EduEntityVerdict(company, website, description string) (bool, string) {
+	if publisherNames[strings.ReplaceAll(pyLower(company), " ", "")] {
+		return false, "directory_or_platform_title"
+	}
+	return leadweb.EduEntityVerdict(company, website, description)
+}
+
+// IsNonEducationalCommercialEntity checks if the entity fails higher-education qualification.
+func IsNonEducationalCommercialEntity(company, website string) bool {
+	ok, _ := EduEntityVerdict(company, website, "")
+	return !ok
+}
+
+// IsEducationalInstitution returns true if the entity is a genuine individual educational institution.
+func IsEducationalInstitution(company, website, description string) bool {
+	ok, _ := EduEntityVerdict(company, website, description)
+	return ok
+}
+
+// SegmentWebQueriesForProfile builds generic, segment-aware web discovery queries from
+// SearchProfile metadata (TargetTypes, TargetIndustries, EntityMode, Geography) without
+// hardcoding any product/workspace-specific names.
+func SegmentWebQueriesForProfile(p *searchprofile.SearchProfile, max int) []string {
+	if p == nil || p.IsLegacyDefault || max <= 0 {
+		return nil
+	}
+	if p.TargetRoleLabel() == searchprofile.TargetRoleInvestor {
+		return nil
+	}
+	if p.EffectiveEntityMode() != searchprofile.EntityEducationalInstitution {
+		return nil
+	}
+	geo := ""
+	if len(p.Geography.Cities) > 0 {
+		geo = strings.TrimSpace(p.Geography.Cities[0])
+	} else if len(p.Geography.States) > 0 {
+		geo = strings.TrimSpace(p.Geography.States[0])
+	} else if len(p.Geography.Countries) > 0 {
+		geo = strings.TrimSpace(p.Geography.Countries[0])
+	} else if strings.EqualFold(p.Geography.Region, "india") || strings.EqualFold(p.Geography.Region, "in") {
+		geo = "India"
+	}
+	isIndia := strings.EqualFold(p.Geography.Region, "india") || strings.EqualFold(p.Geography.Region, "in") ||
+		strings.EqualFold(geo, "India")
+	for _, c := range p.Geography.Countries {
+		if strings.EqualFold(strings.TrimSpace(c), "india") {
+			isIndia = true
+			break
+		}
+	}
+	siteFilter := ""
+	if isIndia {
+		siteFilter = "(site:ac.in OR site:edu.in)"
+	} else if strings.EqualFold(p.Geography.Region, "us") || strings.EqualFold(p.Geography.Region, "usa") {
+		siteFilter = "site:edu"
+	}
+
+	var segments []string
+	seenSeg := map[string]bool{}
+	addSeg := func(s string) {
+		s = strings.TrimSpace(strings.ReplaceAll(s, "_", " "))
+		if s == "" || seenSeg[strings.ToLower(s)] {
+			return
+		}
+		seenSeg[strings.ToLower(s)] = true
+		segments = append(segments, s)
+	}
+	for _, t := range p.TargetTypes {
+		if !strings.EqualFold(t, searchprofile.TargetRoleCustomer) {
+			addSeg(t)
+		}
+	}
+	for _, ind := range p.TargetIndustries {
+		addSeg(ind)
+	}
+	for _, def := range []string{
+		"central university",
+		"state university",
+		"private university",
+		"deemed university",
+		"autonomous college",
+		"engineering college",
+		"management institute",
+	} {
+		addSeg(def)
+	}
+
+	var out []string
+	seenQ := map[string]bool{}
+	for _, seg := range segments {
+		if len(out) >= max {
+			break
+		}
+		var parts []string
+		parts = append(parts, `"`+seg+`"`)
+		if geo != "" {
+			parts = append(parts, geo)
+		}
+		if siteFilter != "" {
+			parts = append(parts, siteFilter)
+		}
+		q := pyStrip(strings.Join(parts, " "))
+		if q != "" && !seenQ[q] {
+			seenQ[q] = true
+			out = append(out, q)
+		}
+	}
+	return out
 }

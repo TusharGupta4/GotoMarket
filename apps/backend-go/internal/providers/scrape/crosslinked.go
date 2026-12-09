@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/leadpeople"
+	"github.com/debpalash/OpenGTM/apps/backend-go/internal/leadweb"
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/providers"
 )
 
@@ -104,9 +105,12 @@ func clParse(r Hit) (Person, bool) {
 	}
 	title := clTitle(r.Title)
 	if title == "" {
+		// Inspect only the first snippet block so concatenated search snippets do not
+		// assign another person's title to this candidate.
+		firstChunk := strings.SplitN(r.Body, "...", 2)[0]
 		for _, kw := range clTitleKeywords {
-			if i := wordKeywordIndex(r.Body, kw); i >= 0 {
-				chunk := trunc(r.Body[i:], 40)
+			if i := wordKeywordIndex(firstChunk, kw); i >= 0 {
+				chunk := trunc(firstChunk[i:], 40)
 				chunk = strings.SplitN(chunk, ".", 2)[0]
 				chunk = strings.SplitN(chunk, ",", 2)[0]
 				title = pyStrip(chunk)
@@ -119,6 +123,55 @@ func clParse(r Hit) (Person, bool) {
 	}
 	return Person{Name: name, Title: title, LinkedIn: u, EvidenceURL: u,
 		EvidenceTitle: trunc(r.Title, 300), EvidenceSnippet: trunc(r.Body, 500)}, true
+}
+
+func clMatchesCompany(r Hit, p Person, company string) bool {
+	titleLow := strings.ToLower(p.Title + " " + r.Title)
+	for _, bad := range []string{"student", "alumni", "alumnus", "alumna", "intern", "aspirant", "fresher"} {
+		if strings.Contains(titleLow, bad) {
+			return false
+		}
+	}
+	tokens := leadweb.EntityTokens(company, nil)
+	if len(tokens) == 0 {
+		for _, w := range strings.Fields(strings.ToLower(company)) {
+			if len(w) >= 3 && w != "the" && w != "and" && w != "for" {
+				tokens = append(tokens, w)
+			}
+		}
+	}
+	if idx := strings.Index(strings.ToLower(r.Title), " at "); idx >= 0 {
+		atOrg := strings.ToLower(strings.TrimSpace(r.Title[idx+4:]))
+		if pipe := strings.IndexAny(atOrg, "|·"); pipe > 0 {
+			atOrg = strings.TrimSpace(atOrg[:pipe])
+		}
+		if atOrg != "" && len(tokens) > 0 {
+			matched := false
+			for _, tok := range tokens {
+				if len(tok) >= 3 && strings.Contains(atOrg, tok) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return false
+			}
+		}
+	}
+	if r.Body != "" && len(tokens) > 0 {
+		hay := strings.ToLower(r.Title + " " + strings.SplitN(r.Body, "...", 2)[0])
+		matched := false
+		for _, tok := range tokens {
+			if len(tok) >= 3 && strings.Contains(hay, tok) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
 }
 
 // clSearch is _ddg_linkedin_search: up to three attempts through web_search
@@ -215,7 +268,7 @@ func (c CrossLinked) findPeople(ctx context.Context, s Search, company, city str
 	seen := map[string]bool{}
 	add := func(hits []Hit) {
 		for _, r := range hits {
-			if p, ok := clParse(r); ok && !seen[strings.ToLower(p.Name)] {
+			if p, ok := clParse(r); ok && clMatchesCompany(r, p, company) && !seen[strings.ToLower(p.Name)] {
 				seen[strings.ToLower(p.Name)] = true
 				people = append(people, p)
 			}

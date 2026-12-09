@@ -284,6 +284,116 @@ func (f *FS) OpenFile(rel string) (*os.File, os.FileInfo, error) {
 	return fh, st, nil
 }
 
+// MkdirAll creates every missing directory in rel under the data dir.
+func (f *FS) MkdirAll(rel string, perm os.FileMode) error {
+	if strings.TrimSpace(rel) == "" || rel == "." {
+		return nil
+	}
+	_, target, err := f.hardenedPath(rel, false)
+	if err != nil {
+		return err
+	}
+	if perm == 0 {
+		perm = 0o755
+	}
+	return os.MkdirAll(target, perm)
+}
+
+// WriteFile atomically writes data to rel (create or replace a regular file).
+// Parents are created as needed. Symlink leaves are refused.
+func (f *FS) WriteFile(rel string, data []byte, perm os.FileMode) error {
+	if strings.ContainsRune(rel, 0) || filepath.IsAbs(rel) || strings.HasPrefix(rel, "/") {
+		return ErrAccessDenied
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
+		if seg == ".." || seg == "" {
+			if seg == ".." {
+				return ErrAccessDenied
+			}
+		}
+	}
+	rel = filepath.ToSlash(filepath.Clean("/" + rel))
+	rel = strings.TrimPrefix(rel, "/")
+	if rel == "" || rel == "." {
+		return ErrAccessDenied
+	}
+	if perm == 0 {
+		perm = 0o644
+	}
+	parent := filepath.ToSlash(filepath.Dir(rel))
+	if parent == "." {
+		parent = ""
+	}
+	if parent != "" {
+		if err := f.MkdirAll(parent, 0o755); err != nil {
+			return err
+		}
+	}
+	root, target, err := f.hardenedPath(rel, false)
+	if err != nil {
+		return err
+	}
+	if st, lerr := os.Lstat(target); lerr == nil {
+		if st.Mode()&os.ModeSymlink != 0 {
+			return ErrAccessDenied
+		}
+		if st.IsDir() {
+			return ErrAccessDenied
+		}
+	} else if !errors.Is(lerr, fs.ErrNotExist) {
+		return lerr
+	}
+	tmpName := filepath.Base(target) + ".tmp-" + fmt.Sprintf("%d", time.Now().UnixNano())
+	tmpRel := rel
+	if parent != "" {
+		tmpRel = parent + "/" + tmpName
+	} else {
+		tmpRel = tmpName
+	}
+	_, tmpPath, err := f.hardenedPath(tmpRel, false)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(tmpPath, data, perm); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if !inside(root, target) {
+		_ = os.Remove(target)
+		return ErrAccessDenied
+	}
+	return nil
+}
+
+// RemoveAllTree deletes a confined file or recursively deletes a confined directory
+// that lives strictly under the data dir. Used only for workspace-owned doc trees.
+func (f *FS) RemoveAllTree(rel string) error {
+	root, p, err := f.hardenedPath(rel, false)
+	if err != nil {
+		return err
+	}
+	if p == root {
+		return ErrRoot
+	}
+	st, err := os.Lstat(p)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if st.Mode()&os.ModeSymlink != 0 {
+		return os.Remove(p)
+	}
+	if !st.IsDir() {
+		return os.Remove(p)
+	}
+	return os.RemoveAll(p)
+}
+
 // Delete removes a file, symlink (the link only) or empty directory; never recursive.
 func (f *FS) Delete(rel string) error {
 	root, p, err := f.hardenedPath(rel, false)

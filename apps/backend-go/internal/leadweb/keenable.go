@@ -17,7 +17,11 @@ const (
 	keenableMaxBody        = 2 << 20
 )
 
-func keenableSearch(ctx context.Context, e *KeyedEngines, query string, n int) []Hit {
+func keenableSearch(ctx context.Context, e *KeyedEngines, query string, n, offset int) []Hit {
+	// Keenable has no start/offset; skip when paging past the first page.
+	if offset > 0 {
+		return nil
+	}
 	// The API permits 1..50 results; the query cap mirrors the other engines.
 	if n <= 0 || strings.TrimSpace(query) == "" || !utf8.ValidString(query) || utf8.RuneCountInString(query) > 500 {
 		return nil

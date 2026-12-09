@@ -113,6 +113,9 @@ services:
       # nginx is the only client on lead_net: trust its X-Real-IP. lead_net has a fixed subnet
       # (LEAD_NET_SUBNET), which is the default trusted range; bridge/LAN peers outside it are untrusted.
       TRUST_PROXY_CIDRS: ${TRUST_PROXY_CIDRS:-${LEAD_NET_SUBNET:-172.29.250.0/24}}
+      DATA_DIR: /home/nonroot/data
+    volumes:
+      - appdata:/home/nonroot/data
     ports:
       # Host-local diagnostics only; public traffic goes through nginx.
       - "127.0.0.1:${API_GO_PORT:-8001}:8000"
@@ -391,6 +394,7 @@ services:
 volumes:
   pgdata:
   redisdata:
+  appdata:
 
 networks:
   # Go services <-> browser service only; internal = no route to the outside.

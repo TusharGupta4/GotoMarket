@@ -33,6 +33,11 @@ func (l LiveWeb) Search(ctx context.Context, q string, n int) []leadweb.Hit {
 	return l.W.Search.Text(ctx, q, leadweb.SearchOptions{MaxResults: n, Workspace: l.WS})
 }
 
+// SearchPage paginates SERP results via keyed engines that support start/offset.
+func (l LiveWeb) SearchPage(ctx context.Context, q string, n, offset int) []leadweb.Hit {
+	return l.W.Search.Text(ctx, q, leadweb.SearchOptions{MaxResults: n, Offset: offset, Workspace: l.WS})
+}
+
 func (l LiveWeb) Fetch(ctx context.Context, url string, tier int, timeout time.Duration) (string, bool) {
 	r := l.W.Fetch.Fetch(ctx, url, leadweb.FetchOptions{Tier: tier, Timeout: timeout})
 	return r.Text, r.OK()

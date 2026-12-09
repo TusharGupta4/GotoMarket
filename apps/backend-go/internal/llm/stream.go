@@ -178,11 +178,11 @@ func (cur Cursor) failover() *Cursor {
 }
 
 // streamRetryForEmpty is the streaming mirror of the callOpenAI reliability
-// retry: only a custom_openai round that produced neither content nor tool
-// calls and does not already have thinking disabled retries (once, because
+// retry: a reasoning-capable provider round that produced neither content nor
+// tool calls and does not already have thinking disabled retries (once, because
 // the retry cursor carries the flag, so it can never loop).
 func (c *Client) streamRetryForEmpty(prov ChatProvider, gotContent, gotToolCalls bool) bool {
-	return prov.ID == CustomOpenAIID && !gotContent && !gotToolCalls && !hasDisableThinking(prov.ExtraBody)
+	return !gotContent && !gotToolCalls && canDisableThinking(prov.ID, prov.ExtraBody)
 }
 
 // streamOnce talks to cursor.Provider once. It returns the cursor to retry on
@@ -266,6 +266,41 @@ func (c *Client) streamOnce(ctx context.Context, req StreamRequest, cursor Curso
 
 	acc := map[int]*ToolCall{}
 	gotContent, gotToolCalls := false, false
+	// Buffer content deltas for the round so inline reasoning tags — including
+	// orphan </think> closing tags that appear after prefilled reasoning — can
+	// be retracted and stripped before any user-facing FrameContent is emitted.
+	var rawChunks []string
+	var rawBuf strings.Builder
+	flushBuffered := func() bool {
+		if rawBuf.Len() == 0 {
+			return true
+		}
+		raw := rawBuf.String()
+		clean := SanitizeReasoning(raw)
+		rawBuf.Reset()
+		chunks := rawChunks
+		rawChunks = nil
+		if clean == "" {
+			return true
+		}
+		if clean == raw {
+			for _, ch := range chunks {
+				if ch == "" {
+					continue
+				}
+				gotContent = true
+				if !send(Frame{Kind: FrameContent, Text: ch}) {
+					return false
+				}
+			}
+			return true
+		}
+		if trimmed := strings.TrimSpace(clean); trimmed == "" {
+			return true
+		}
+		gotContent = true
+		return send(Frame{Kind: FrameContent, Text: strings.TrimLeft(clean, "\r\n")})
+	}
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 0, min(64<<10, maxStreamLine)), maxStreamLine)
 	touch() // headers arrived
@@ -282,6 +317,9 @@ func (c *Client) streamOnce(ctx context.Context, req StreamRequest, cursor Curso
 		if data, ok := strings.CutPrefix(strings.TrimRight(line, "\r\n"), "data: "); ok && more {
 			touch()
 			if data == "[DONE]" {
+				if !flushBuffered() {
+					return nil, nil
+				}
 				// Reasoning-server reliability (mirrors callOpenAI): a
 				// thinking model can stream its whole budget into the
 				// reasoning block and finish with no content/tool-call
@@ -289,7 +327,7 @@ func (c *Client) streamOnce(ctx context.Context, req StreamRequest, cursor Curso
 				// custom_openai server with thinking disabled.
 				if c.streamRetryForEmpty(prov, gotContent, gotToolCalls) {
 					prov2 := prov
-					prov2.ExtraBody = withDisableThinking(prov.ExtraBody)
+					prov2.ExtraBody = withDisableThinking(prov.ID, prov.ExtraBody)
 					return &Cursor{Provider: prov2, Fallbacks: cursor.Fallbacks}, nil
 				}
 				send(Frame{Kind: FrameDone})
@@ -297,12 +335,13 @@ func (c *Client) streamOnce(ctx context.Context, req StreamRequest, cursor Curso
 			}
 			calls, content, done := parseChunk(data, acc)
 			if content != "" {
-				gotContent = true
-				if !send(Frame{Kind: FrameContent, Text: content}) {
-					return nil, nil
-				}
+				rawChunks = append(rawChunks, content)
+				rawBuf.WriteString(content)
 			}
 			if done {
+				if !flushBuffered() {
+					return nil, nil
+				}
 				gotToolCalls = true
 				send(Frame{Kind: FrameToolCalls, ToolCalls: calls})
 				return nil, &cursor
@@ -314,12 +353,20 @@ func (c *Client) streamOnce(ctx context.Context, req StreamRequest, cursor Curso
 			}
 			rerr := sc.Err()
 			if rerr == nil {
+				if !flushBuffered() {
+					return nil, nil
+				}
 				if c.streamRetryForEmpty(prov, gotContent, gotToolCalls) {
 					prov2 := prov
-					prov2.ExtraBody = withDisableThinking(prov.ExtraBody)
+					prov2.ExtraBody = withDisableThinking(prov.ID, prov.ExtraBody)
 					return &Cursor{Provider: prov2, Fallbacks: cursor.Fallbacks}, nil
 				}
 				return nil, nil // EOF
+			}
+			if ctx.Err() == nil {
+				if !flushBuffered() {
+					return nil, nil
+				}
 			}
 			if errors.Is(rerr, bufio.ErrTooLong) {
 				send(Frame{Kind: FrameError, Text: "AI provider error: stream line too long"})

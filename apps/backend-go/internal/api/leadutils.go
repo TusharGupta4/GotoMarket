@@ -244,6 +244,7 @@ func (h *leadUtils) score(w http.ResponseWriter, r *http.Request) {
 	}
 	var company any
 	var score int
+	var breakdown *leadscore.ScoreBreakdown
 	switch {
 	case body.LeadID != nil:
 		wc, _ := identity.WorkspaceFrom(r.Context())
@@ -256,7 +257,13 @@ func (h *leadUtils) score(w http.ResponseWriter, r *http.Request) {
 			found = true
 			company, _ = ls[0].Get("company")
 			score, err = leadscore.ScoreE(ls[0], nil)
-			return err
+			if err != nil {
+				return err
+			}
+			qa := leadscore.EvaluateQualificationState(ls[0], nil, score)
+			bd := leadscore.ComputeScoreBreakdown(ls[0], nil, qa, score)
+			breakdown = &bd
+			return nil
 		})
 		if err != nil {
 			h.d.logger().Error("leadutils: score failed", "err_type", errTypeName(err))
@@ -294,5 +301,16 @@ func (h *leadUtils) score(w http.ResponseWriter, r *http.Request) {
 	out.Set("company", company)
 	out.Set("score", score)
 	out.Set("tier", leadscore.Tier(score))
+	if breakdown != nil {
+		out.Set("scores", map[string]any{
+			"icp_fit": breakdown.ICPFit, "buying_intent": breakdown.BuyingIntent,
+			"investor_fit": breakdown.InvestorFit, "primary": breakdown.Primary,
+			"primary_kind": breakdown.PrimaryKind,
+		})
+		out.Set("score_meta", map[string]any{
+			"confidence": breakdown.Confidence, "data_completeness": breakdown.Completeness,
+			"unknown_factors": breakdown.Unknowns, "contradictions": breakdown.Contradictions,
+		})
+	}
 	httpx.WriteJSON(w, http.StatusOK, out)
 }

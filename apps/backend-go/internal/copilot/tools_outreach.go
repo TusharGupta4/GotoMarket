@@ -3,6 +3,7 @@ package copilot
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 
@@ -11,11 +12,15 @@ import (
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/wbcrud"
 )
 
+func splitLines(s string) []string {
+	return strings.Split(s, "\n")
+}
+
 // This file ports suggest_outreach and draft_grounded_outreach (plan 15 WP-COPILOT-TOOLS). Both only produce
 // text: suggest_outreach returns a template message, draft_grounded_outreach persists a draft row through
 // internal/outreachdraft. Neither can send, enqueue or schedule mail.
 
-// icpValueProposition is leadgen/config.py ICP["value_proposition"].
+// icpValueProposition is leadgen/config.py ICP["value_proposition"] (legacy fallback).
 const icpValueProposition = "Yupcha Superadmin Console — Unified multi-database CRM " +
 	"for candidate tracking, attendance, client management, " +
 	"and automated reporting"
@@ -48,6 +53,16 @@ func (t *Turn) suggestOutreach(ctx context.Context, a map[string]any) (string, b
 			spec = "your industry"
 		}
 		company := lead.Company
+		vp := icpValueProposition
+		if block := loadBusinessICPBlock(ctx, tx); block != "" {
+			// Prefer the first value-proposition line from the approved Business Profile.
+			for _, line := range splitLines(block) {
+				if len(line) > len("**Value Proposition:** ") && line[:len("**Value Proposition:** ")] == "**Value Proposition:** " {
+					vp = line[len("**Value Proposition:** "):]
+					break
+				}
+			}
+		}
 		msg := wbcrud.NewObj()
 		channel, present := a["channel"]
 		if !present {
@@ -67,7 +82,7 @@ func (t *Turn) suggestOutreach(ctx context.Context, a map[string]any) (string, b
 				"I noticed "+company+" specializes in "+spec+in+". "+
 				"Companies like yours often struggle with fragmented candidate tracking, "+
 				"attendance management, and client reporting.\n\n"+
-				"We built "+icpValueProposition+" — specifically for "+spec+" firms. "+
+				"We built "+vp+" — specifically for "+spec+" firms. "+
 				"It consolidates everything into one unified console.\n\n"+
 				"Would you be open to a quick 15-min walkthrough this week?\n\n"+
 				"Best regards")
@@ -81,7 +96,7 @@ func (t *Turn) suggestOutreach(ctx context.Context, a map[string]any) (string, b
 			msg.Set("body", "Hi "+contact+", I came across "+company+"'s profile and was impressed "+
 				"by your work in "+spec+". "+
 				"We've been helping similar "+spec+" companies streamline operations "+
-				"with "+icpValueProposition+". "+
+				"with "+vp+". "+
 				"Would love to connect and share how we've helped firms like yours. "+
 				"Open to a quick chat?")
 			msg.Set("channel", "linkedin")

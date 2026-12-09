@@ -18,6 +18,8 @@ export const queryKeys = {
     list: (filters: Record<string, string>) => ["leads", "list", filters] as const,
     detail: (id: number) => ["leads", "detail", id] as const,
     timeline: (id: number) => ["leads", "timeline", id] as const,
+    intelligence: (id: number) => ["leads", "intelligence", id] as const,
+    intelligenceTimeline: (id: number) => ["leads", "intelligence-timeline", id] as const,
   },
   stats: {
     all: ["stats"] as const,

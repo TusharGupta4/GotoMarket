@@ -111,6 +111,48 @@ func (p PgLedger) Detail(ctx context.Context, id string) (status, errMsg, intent
 	return
 }
 
+// GetIntentDetails returns the raw intent_details JSON for a job.
+func (p PgLedger) GetIntentDetails(ctx context.Context, id string) (string, error) {
+	var details string
+	err := p.tx(ctx, func(q *gen.Queries, _ pgx.Tx) error {
+		row, e := q.CJGet(ctx, id)
+		if errors.Is(e, pgx.ErrNoRows) {
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		details = row.IntentDetails
+		return nil
+	})
+	return details, err
+}
+
+// UpdateIntentDetails persists discovery resume state (Phase 2).
+func (p PgLedger) UpdateIntentDetails(ctx context.Context, id, details string) error {
+	return p.tx(ctx, func(_ *gen.Queries, tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			UPDATE collection_jobs SET intent_details = $1
+			WHERE id = $2 AND workspace_id = current_setting('app.workspace_id', true)`,
+			details, id)
+		return err
+	})
+}
+
+// SetTier writes collection_jobs.tier for discovery Tier 1/2 reporting.
+func (p PgLedger) SetTier(ctx context.Context, id string, tier int) error {
+	if tier <= 0 {
+		tier = DiscoveryTier1
+	}
+	return p.tx(ctx, func(_ *gen.Queries, tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			UPDATE collection_jobs SET tier = $1
+			WHERE id = $2 AND workspace_id = current_setting('app.workspace_id', true)`,
+			tier, id)
+		return err
+	})
+}
+
 // PgStore is the Store of one workspace.
 type PgStore struct {
 	Pool *pgxpool.Pool

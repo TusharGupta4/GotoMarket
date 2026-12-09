@@ -45,6 +45,20 @@ func TestCollectHandlersRegistration(t *testing.T) {
 	}
 }
 
+func TestCollectJobLimit(t *testing.T) {
+	d, ok := collectLimit(collect.JobTypeCollect)
+	if !ok || int(d.Seconds()) != 3600 {
+		t.Fatalf("%v %v", d, ok)
+	}
+	d, ok = collectLimit(collect.JobTypeBulkEnrich)
+	if !ok || int(d.Seconds()) != 3600 {
+		t.Fatalf("%v %v", d, ok)
+	}
+	if _, ok := collectLimit("send"); ok {
+		t.Fatal("send is not a collect job")
+	}
+}
+
 // source_health_check probes in process over the worker's leadweb; without one it fails permanently.
 func TestSourceHealthHandler(t *testing.T) {
 	log := telemetry.NewLogger(io.Discard)

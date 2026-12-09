@@ -17,7 +17,7 @@ describe("shared application navigation", () => {
     const routes = ALL_NAVIGATION.map(item => item.to)
     expect(new Set(routes).size).toBe(routes.length)
     expect([...routes].sort()).toEqual([
-      "/overview", "/companies", "/people", "/chat", "/leads", "/audiences", "/workbooks", "/templates", "/search",
+      "/overview", "/companies", "/people", "/chat", "/leads", "/audiences", "/workbooks", "/templates", "/search", "/collect",
       "/agents", "/outreach", "/automations", "/watches", "/signals", "/sources",
       "/analytics", "/agency", "/campaigns", "/notifications", "/settings",
     ].sort())
@@ -28,7 +28,7 @@ describe("shared application navigation", () => {
     expect(Object.fromEntries(ALL_NAVIGATION.map(item => [item.key, item.to]))).toMatchObject({
       d: "/overview", b: "/companies", e: "/people", w: "/workbooks", a: "/audiences", i: "/signals", o: "/outreach",
       h: "/chat", t: "/agents", u: "/automations", v: "/watches", p: "/campaigns", r: "/sources", m: "/templates",
-      y: "/analytics", f: "/search", l: "/leads", k: "/agency", n: "/notifications", s: "/settings",
+      y: "/analytics", f: "/search", c: "/collect", l: "/leads", k: "/agency", n: "/notifications", s: "/settings",
     })
   })
   test("organises pages into the six task areas plus Home and Assistant", () => {
@@ -36,7 +36,7 @@ describe("shared application navigation", () => {
       .toEqual(["Find", "Records", "Enrich", "Engage", "Measure", "Admin"])
     expect(NAVIGATION_AREAS.filter(area => area.placement === "top").map(area => area.label)).toEqual(["Home", "Assistant"])
     const pages = (id: string) => NAVIGATION_AREAS.find(area => area.id === id)?.pages.map(page => page.to)
-    expect(pages("find")).toEqual(["/search", "/sources", "/signals", "/watches"])
+    expect(pages("find")).toEqual(["/search", "/collect", "/sources", "/signals", "/watches"])
     expect(pages("records")).toEqual(["/companies", "/people", "/audiences", "/leads"])
     expect(pages("enrich")).toEqual(["/workbooks", "/templates", "/agents"])
     expect(pages("engage")).toEqual(["/outreach", "/campaigns", "/automations"])

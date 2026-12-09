@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/leadweb"
+	"github.com/debpalash/OpenGTM/apps/backend-go/internal/searchprofile"
 )
 
 // The enrichment modules the pipeline runs in process: website contact scraping
@@ -16,21 +17,44 @@ import (
 
 // ── website_scraper.enrich_leads_from_websites ──────────────────────────────
 
+// WebsiteEnrichProgress reports progress after each batch of EnrichFromWebsites.
+type WebsiteEnrichProgress struct {
+	Completed    int
+	Total        int
+	Batch        int
+	TotalBatches int
+}
+
 // EnrichFromWebsites scrapes the site (home, /contact, /contact-us, /about) of every lead that has
 // a website but lacks a phone or an email, batchSize leads at a time in parallel. The website is
-// reduced to scheme://host first; found values only fill empty fields.
-func EnrichFromWebsites(ctx context.Context, w Web, leads []*Lead, batchSize int) {
+// reduced to scheme://host first; found values only fill empty fields. Optional progress callbacks
+// receive a WebsiteEnrichProgress update after each completed batch.
+func EnrichFromWebsites(ctx context.Context, w Web, leads []*Lead, batchSize int, onProgress ...func(WebsiteEnrichProgress)) {
+	if batchSize <= 0 {
+		batchSize = 5
+	}
+	var report func(WebsiteEnrichProgress)
+	for _, fn := range onProgress {
+		if fn != nil {
+			report = fn
+		}
+	}
 	var needs []*Lead
 	for _, l := range leads {
 		if l.HasWebsite() && (!l.HasPhone() || !l.HasEmail()) {
 			needs = append(needs, l)
 		}
 	}
-	for i := 0; i < len(needs); i += batchSize {
+	total := len(needs)
+	if total == 0 {
+		return
+	}
+	totalBatches := (total + batchSize - 1) / batchSize
+	for i := 0; i < total; i += batchSize {
 		if ctx.Err() != nil {
 			return
 		}
-		batch := needs[i:min(i+batchSize, len(needs))]
+		batch := needs[i:min(i+batchSize, total)]
 		res := make([]leadweb.SiteContacts, len(batch))
 		var wg sync.WaitGroup
 		for k, l := range batch {
@@ -61,6 +85,14 @@ func EnrichFromWebsites(ctx context.Context, w Web, leads []*Lead, batchSize int
 				l.Description = r.Description
 			}
 		}
+		if report != nil && ctx.Err() == nil {
+			report(WebsiteEnrichProgress{
+				Completed:    min(i+len(batch), total),
+				Total:        total,
+				Batch:        i/batchSize + 1,
+				TotalBatches: totalBatches,
+			})
+		}
 	}
 }
 
@@ -68,15 +100,66 @@ func EnrichFromWebsites(ctx context.Context, w Web, leads []*Lead, batchSize int
 
 // dmTitles is TARGET_TITLES, ordered by decision-making authority.
 var dmTitles = []string{"Founder", "CEO", "Managing Director", "CHRO", "HR Director", "CTO", "COO", "VP HR"}
+var eduDmTitles = []string{"Registrar", "Director", "Dean", "Principal", "Vice Chancellor"}
 
 type decisionMaker struct {
 	Name     string `json:"name"`
 	Title    string `json:"title"`
 	Linkedin string `json:"linkedin"`
+	Role     string `json:"role,omitempty"` // investor-team: partner | principal | gp | other
 }
 
-func searchDecisionMaker(ctx context.Context, w Web, company, title string) *decisionMaker {
-	q := `site:linkedin.com/in "` + company + `" "` + title + `" India`
+var nonPersonRoleWords = map[string]bool{
+	"principal": true, "director": true, "dean": true, "registrar": true, "chancellor": true,
+	"professor": true, "president": true, "manager": true, "admin": true, "office": true,
+	"department": true, "college": true, "university": true, "institute": true, "dcms": true,
+	"hod": true, "head": true, "student": true, "alumni": true, "admission": true,
+	"admissions": true, "enquiry": true, "contact": true, "support": true, "ceo": true,
+	"cto": true, "cfo": true, "campus": true, "faculty": true, "ventures": true, "capital": true,
+}
+
+func isValidPersonName(name string) bool {
+	s := pyStrip(name)
+	if n := runeLen(s); n < 3 || n > 60 {
+		return false
+	}
+	words := strings.Fields(s)
+	if len(words) < 2 || len(words) > 5 {
+		return false
+	}
+	for _, w := range words {
+		clean := strings.NewReplacer(".", "", "'", "", "-", "").Replace(strings.ToLower(w))
+		if clean == "" {
+			continue
+		}
+		if nonPersonRoleWords[clean] {
+			return false
+		}
+		for _, r := range clean {
+			if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func searchDecisionMaker(ctx context.Context, w Web, company, title, geoHint string, strictProfile bool) *decisionMaker {
+	return searchDecisionMakerOpts(ctx, w, company, title, geoHint, strictProfile, false)
+}
+
+func searchDecisionMakerOpts(ctx context.Context, w Web, company, title, geoHint string, strictProfile, requireOrgAssoc bool) *decisionMaker {
+	loc := "India"
+	if strictProfile {
+		loc = geoHint
+	} else if geoHint != "" {
+		loc = geoHint
+	}
+	q := `site:linkedin.com/in "` + company + `" "` + title + `"`
+	if loc != "" {
+		q += " " + loc
+	}
+	tokens := leadweb.EntityTokens(company, nil)
 	for _, r := range w.Search(ctx, q, 2) {
 		if !strings.Contains(r.Href, "/in/") {
 			continue
@@ -88,14 +171,166 @@ func searchDecisionMaker(ctx context.Context, w Web, company, title string) *dec
 		if n := runeLen(name); n < 3 || n > 60 {
 			continue
 		}
-		return &decisionMaker{Name: name, Title: title, Linkedin: strings.TrimRight(strings.Split(r.Href, "?")[0], "/")}
+		hay := strings.ToLower(r.Title + " " + r.Body)
+		if strictProfile {
+			if !isValidPersonName(name) {
+				continue
+			}
+			if isStudentOrAlumniSnippet(hay) {
+				continue
+			}
+			if len(tokens) > 0 {
+				matched := false
+				for _, tok := range tokens {
+					if len(tok) >= 3 && strings.Contains(hay, tok) {
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					continue
+				}
+			}
+		}
+		// Investor track: require organisation association even when SERP snippets are thin.
+		if requireOrgAssoc {
+			if len(tokens) == 0 {
+				continue
+			}
+			titleHay := strings.ToLower(r.Title)
+			matched := false
+			for _, tok := range tokens {
+				if len(tok) < 3 {
+					continue
+				}
+				if leadweb.ContainsTokenBoundary(titleHay, tok) || leadweb.ContainsTokenBoundary(hay, tok) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+			// Exclude portfolio founders / operators unless they hold an investment role.
+			if isPortfolioFounderMismatch(hay, title) {
+				continue
+			}
+			if classifyInvestorTeamRole(title) == "" && classifyInvestorTeamRole(r.Title) == "" {
+				continue
+			}
+		}
+		linkedin := strings.TrimRight(strings.Split(r.Href, "?")[0], "/")
+		if linkedin == "" {
+			continue
+		}
+		role := classifyInvestorTeamRole(title)
+		if role == "" {
+			role = classifyInvestorTeamRole(r.Title)
+		}
+		return &decisionMaker{
+			Name: name, Title: title,
+			Linkedin: linkedin,
+			Role:     role,
+		}
 	}
 	return nil
 }
 
+// classifyInvestorTeamRole maps a title into Partner / Principal / GP (or "").
+func classifyInvestorTeamRole(title string) string {
+	low := strings.ToLower(strings.TrimSpace(title))
+	if low == "" {
+		return ""
+	}
+	switch {
+	case strings.Contains(low, "general partner") || strings.Contains(low, "managing partner") ||
+		strings.HasPrefix(low, "gp ") || strings.HasSuffix(low, " gp") || low == "gp":
+		return "gp"
+	case strings.Contains(low, "principal"):
+		return "principal"
+	case strings.Contains(low, "partner") && !strings.Contains(low, "partnerships manager"):
+		return "partner"
+	case strings.Contains(low, "investment director") ||
+		(strings.Contains(low, "investor") && strings.Contains(low, "relations")):
+		return "principal"
+	default:
+		return ""
+	}
+}
+
+// isPortfolioFounderMismatch detects LinkedIn hits for portfolio-company founders/CEOs
+// that lack an investment-role title at the fund.
+func isPortfolioFounderMismatch(hay, searchedTitle string) bool {
+	lowTitle := strings.ToLower(searchedTitle)
+	if classifyInvestorTeamRole(searchedTitle) != "" {
+		return false
+	}
+	founderCue := strings.Contains(hay, "founder") || strings.Contains(hay, "co-founder") ||
+		strings.Contains(hay, "ceo") || strings.Contains(hay, "chief executive")
+	if !founderCue {
+		return false
+	}
+	// Founder/CEO without Partner/GP/Principal in the same snippet is a portfolio mismatch.
+	if classifyInvestorTeamRole(hay) == "" {
+		return true
+	}
+	_ = lowTitle
+	return false
+}
+
+// prioritizeInvestorTeamTitles puts Partner / Principal / GP titles first while
+// preserving relative order within each priority band.
+func prioritizeInstitutionalTitles(titles []string) []string {
+	preferred := institutionalPersonaTitles
+	seen := map[string]bool{}
+	var out []string
+	push := func(t string) {
+		t = strings.TrimSpace(t)
+		if t == "" || seen[strings.ToLower(t)] {
+			return
+		}
+		seen[strings.ToLower(t)] = true
+		out = append(out, t)
+	}
+	for _, t := range preferred {
+		push(t)
+	}
+	for _, t := range titles {
+		push(t)
+	}
+	return out
+}
+
+func prioritizeInvestorTeamTitles(titles []string) []string {
+	if len(titles) == 0 {
+		return []string{"General Partner", "Managing Partner", "Partner", "Principal"}
+	}
+	var high, rest []string
+	seen := map[string]bool{}
+	push := func(dst *[]string, t string) {
+		k := strings.ToLower(strings.TrimSpace(t))
+		if k == "" || seen[k] {
+			return
+		}
+		seen[k] = true
+		*dst = append(*dst, t)
+	}
+	for _, t := range titles {
+		switch classifyInvestorTeamRole(t) {
+		case "gp", "partner", "principal":
+			push(&high, t)
+		default:
+			push(&rest, t)
+		}
+	}
+	for _, t := range []string{"General Partner", "Managing Partner", "Partner", "Principal"} {
+		push(&high, t)
+	}
+	return append(high, rest...)
+}
+
 // FindDecisionMakersForLead is find_decision_makers_for_lead: up to maxContacts distinct people
-// over the target titles, 1.5 s apart; the first becomes the contact person (and LinkedIn URL)
-// when the lead has none.
+// over the configured profile target titles (or legacy dmTitles), pausing between searches.
 func FindDecisionMakersForLead(ctx context.Context, w Web, sleep func(context.Context, time.Duration) error, l *Lead, maxContacts int) {
 	if l.Company == "" || runeLen(l.Company) < 3 {
 		return
@@ -106,12 +341,53 @@ func FindDecisionMakersForLead(ctx context.Context, w Web, sleep func(context.Co
 			return
 		}
 	}
+	titles := dmTitles
+	sleepDur := 1500 * time.Millisecond
+	strictProfile := false
+	requireOrgAssoc := false
+	geoHint := ""
+	p := effectiveLeadProfile(l)
+	if p != nil && !p.IsLegacyDefault {
+		strictProfile = true
+		sleepDur = 500 * time.Millisecond
+		if len(p.DecisionMakerTitles) > 0 {
+			titles = p.DecisionMakerTitles
+		}
+		// Phase 4: investor tracks prioritize Partner / Principal / GP discovery order.
+		if searchprofile.EffectiveTargetRole(p) == searchprofile.TargetRoleInvestor {
+			titles = prioritizeInvestorTeamTitles(titles)
+			requireOrgAssoc = true
+		}
+		if len(p.Geography.Countries) > 0 {
+			geoHint = p.Geography.Countries[0]
+		} else if len(p.Geography.Cities) > 0 {
+			geoHint = p.Geography.Cities[0]
+		} else {
+			switch strings.ToLower(strings.TrimSpace(p.Geography.Region)) {
+			case "eu":
+				geoHint = "Europe"
+			case "uk":
+				geoHint = "United Kingdom"
+			case "us", "usa":
+				geoHint = "United States"
+			case "india", "in":
+				geoHint = "India"
+			}
+		}
+	} else if IsEducationQuery(l.Specialization) {
+		titles = eduDmTitles
+		sleepDur = 500 * time.Millisecond
+		strictProfile = true
+	}
+	if p != nil && !p.IsLegacyDefault && p.EffectiveEntityMode() == searchprofile.EntityEducationalInstitution {
+		titles = prioritizeInstitutionalTitles(titles)
+	}
 	var found []decisionMaker
-	for _, title := range dmTitles {
+	for _, title := range titles {
 		if len(found) >= maxContacts || ctx.Err() != nil {
 			break
 		}
-		if r := searchDecisionMaker(ctx, w, l.Company, title); r != nil {
+		if r := searchDecisionMakerOpts(ctx, w, l.Company, title, geoHint, strictProfile, requireOrgAssoc); r != nil {
 			dup := false
 			for _, f := range found {
 				if pyLower(f.Name) == pyLower(r.Name) {
@@ -123,7 +399,7 @@ func FindDecisionMakersForLead(ctx context.Context, w Web, sleep func(context.Co
 				found = append(found, *r)
 			}
 		}
-		if sleep(ctx, 1500*time.Millisecond) != nil {
+		if sleep(ctx, sleepDur) != nil {
 			break
 		}
 	}
@@ -142,7 +418,11 @@ func FindDecisionMakersForLead(ctx context.Context, w Web, sleep func(context.Co
 func dmList(ds []decisionMaker) []any {
 	out := make([]any, len(ds))
 	for i, d := range ds {
-		out[i] = dict{{"name", d.Name}, {"title", d.Title}, {"linkedin", d.Linkedin}}
+		row := dict{{"name", d.Name}, {"title", d.Title}, {"linkedin", d.Linkedin}}
+		if d.Role != "" {
+			row = append(row, kv{"role", d.Role})
+		}
+		out[i] = row
 	}
 	return out
 }
@@ -189,19 +469,60 @@ func DomainFromURL(u string) string {
 	return strings.TrimPrefix(n, "www.")
 }
 
+var honorificPrefixes = map[string]bool{
+	"dr": true, "prof": true, "mr": true, "mrs": true, "ms": true,
+	"miss": true, "shri": true, "smt": true, "er": true, "rev": true,
+}
+
+func sanitizeEmailNameToken(tok string) string {
+	t := pyLower(strings.TrimSpace(tok))
+	t = strings.Trim(t, "._-")
+	var b strings.Builder
+	for _, r := range t {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
 func splitName(full string) (string, string) {
 	parts := pySplit(full)
+	for len(parts) > 1 {
+		head := strings.Trim(pyLower(parts[0]), ".,")
+		if !honorificPrefixes[head] {
+			break
+		}
+		parts = parts[1:]
+	}
 	switch len(parts) {
 	case 0:
 		return "", ""
 	case 1:
-		return pyLower(parts[0]), ""
+		return sanitizeEmailNameToken(parts[0]), ""
 	}
-	return pyLower(parts[0]), pyLower(parts[len(parts)-1])
+	return sanitizeEmailNameToken(parts[0]), sanitizeEmailNameToken(parts[len(parts)-1])
+}
+
+func isStudentOrAlumniSnippet(hay string) bool {
+	for _, cue := range []string{
+		"student", "alumni", "intern", "completed my", "diploma",
+		"pursuing", "graduated from", "undergraduate", "postgraduate",
+		"class of ", "batch of ", "ex-student", "former student",
+		"b.tech", "m.tech", "b.e.",
+	} {
+		if strings.Contains(hay, cue) {
+			return true
+		}
+	}
+	return false
 }
 
 // PersonalPatterns is generate_personal_patterns.
 func PersonalPatterns(first, last, domain string) []string {
+	first = sanitizeEmailNameToken(first)
+	last = sanitizeEmailNameToken(last)
+	domain = strings.TrimSpace(strings.ToLower(domain))
 	if first == "" || domain == "" {
 		return nil
 	}
@@ -281,12 +602,44 @@ func EnrichPersonalEmails(ctx context.Context, w Web, e Enrichers, sleep func(co
 			continue
 		}
 		domain := DomainFromURL(l.Website)
-		if domain == "" || l.EmailConfidence == "found" || l.EmailConfidence == "verified" || l.EmailConfidence == "pattern" {
+		if domain == "" || l.EmailConfidence == "found" || l.EmailConfidence == "verified" ||
+			l.EmailConfidence == "pattern" || l.EmailConfidence == "website_verified" || l.EmailConfidence == "smtp_verified" {
 			continue
 		}
+		p := effectiveLeadProfile(l)
+		profileActive := p != nil && !p.IsLegacyDefault
+		if profileActive {
+			if !isValidPersonName(l.ContactPerson) {
+				continue
+			}
+			if leadweb.MatchesDomainList(domain, p.ExclusionRules.ExcludedDomains) || leadweb.IsPlatformOrDirectoryDomain(domain) {
+				continue
+			}
+			// Never overwrite an institutional/corporate email already confirmed for the entity domain.
+			if l.Email != "" && leadweb.SameOrganizationDomain(emailDomain(l.Email), domain) && l.EmailConfidence != "unverified" && l.EmailConfidence != "" {
+				continue
+			}
+		}
 		email, conf := FindPersonalEmail(ctx, w, e, l.ContactPerson, l.Company, domain)
+		if profileActive && email != "" && !searchprofile.CleanEmailForProfile(email, l.Website, conf == "found" || conf == "smtp_verified", p) {
+			email, conf = "", ""
+		}
 		if email != "" && conf != "" {
 			old := l.Email
+			if profileActive && old != "" && conf == "pattern" && leadweb.SameOrganizationDomain(emailDomain(old), domain) {
+				if l.DecisionMakers != "" {
+					if dms, ok := decodeDicts(l.DecisionMakers); ok {
+						for _, dm := range dms {
+							if n, _ := dm.get("name"); pyLower(pyStr(n)) == pyLower(l.ContactPerson) {
+								dm.set("email", email)
+								dm.set("email_confidence", conf)
+							}
+						}
+						l.DecisionMakers = pyDumps(dictsAny(dms))
+					}
+				}
+				continue
+			}
 			l.Email, l.EmailConfidence = email, conf
 			if l.DecisionMakers != "" {
 				if dms, ok := decodeDicts(l.DecisionMakers); ok {
@@ -329,7 +682,8 @@ func FindEmailViaSearch(ctx context.Context, w Web, company, city, domain string
 			}
 		}
 		for _, e := range emails {
-			if low := pyLower(e); !anyIn(low, []string{"example", "domain", "email.com"}) {
+			if low := pyLower(e); !anyIn(low, []string{"example", "domain", "email.com"}) &&
+				!leadweb.IsPlatformOrDirectoryDomain(emailDomain(e)) && !leadweb.IsGenericSystemEmail(e) {
 				return e
 			}
 		}
@@ -340,8 +694,8 @@ func FindEmailViaSearch(ctx context.Context, w Web, company, city, domain string
 // EnrichEmails is enrich_emails for one lead (bulk "find_emails"): a searched address
 // ("found" — discovered on a public page, NOT verified; honesty rule: a harvested address
 // never carries a verification claim without evidence), else the SMTP-checked info@<domain>
-// guess ("smtp_verified" when the mailbox answered, "generic" when unknown, nothing when the
-// server rejected it).
+// reception guess. Generic reception/pitch inboxes are always labeled "generic" (or
+// "generic_deliverable" when SMTP answered) — never "smtp_verified" / "verified".
 func EnrichEmails(ctx context.Context, w Web, e Enrichers, l *Lead) {
 	if l.HasEmail() || l.Company == "" {
 		return
@@ -351,9 +705,19 @@ func EnrichEmails(ctx context.Context, w Web, e Enrichers, l *Lead) {
 		if e.Disposable(email) {
 			return
 		}
-		l.Email, l.EmailConfidence = email, "found"
+		if p := effectiveLeadProfile(l); p != nil && !p.IsLegacyDefault {
+			if !searchprofile.CleanEmailForProfile(email, l.Website, false, p) {
+				goto fallbackDomainGuess
+			}
+		}
+		conf := "found"
+		if isReceptionOrPitchInbox(email) {
+			conf = "generic" // harvested reception inbox — not a decision-maker contact
+		}
+		l.Email, l.EmailConfidence = email, conf
 		return
 	}
+fallbackDomainGuess:
 	if domain == "" {
 		return
 	}
@@ -365,8 +729,24 @@ func EnrichEmails(ctx context.Context, w Web, e Enrichers, l *Lead) {
 	l.Email = guess
 	l.EmailConfidence = "generic"
 	if d != nil && *d {
-		l.EmailConfidence = "smtp_verified"
+		l.EmailConfidence = "generic_deliverable" // deliverable reception inbox, still not verified DM
 	}
+}
+
+func isReceptionOrPitchInbox(email string) bool {
+	e := strings.ToLower(strings.TrimSpace(email))
+	at := strings.IndexByte(e, '@')
+	if at <= 0 {
+		return false
+	}
+	local := e[:at]
+	for _, pfx := range []string{"info", "contact", "hello", "support", "admin", "office",
+		"reception", "enquiry", "inquiry", "pitch", "deals", "team", "mail"} {
+		if local == pfx {
+			return true
+		}
+	}
+	return false
 }
 
 // ── ordered JSON object lists (decision_makers) ─────────────────────────────

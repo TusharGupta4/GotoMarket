@@ -67,9 +67,10 @@ func (e timeoutErr) Temporary() bool { return true }
 // in url_guard) the egress guard does that at dial time, so DNS entries are
 // skipped.
 type replay struct {
-	t    *testing.T
-	tr   *transcript
-	next int
+	t        *testing.T
+	tr       *transcript
+	next     int
+	seenHTTP bool
 }
 
 func (r *replay) skipDNS() {
@@ -127,8 +128,20 @@ func (r *replay) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.Method != want.Method {
 		r.t.Errorf("%s: method %s want %s", r.tr.file, req.Method, want.Method)
 	}
-	if got, w := req.URL.String(), r.tr.fresh(want.URL); got != w {
-		r.t.Errorf("%s: url\n got %s\nwant %s", r.tr.file, redact(got, r.tr.Secrets), want.URL)
+	wantURL := r.tr.fresh(want.URL)
+	// Hardening deviation (Phase 1 Task 1): jsonld_firmographics preserves
+	// meaningful URL paths/query params on the initial fetch so companies on
+	// shared hosts do not collide, whereas legacy Python transcripts stripped
+	// paths via normalize_website_url.
+	isFirstHTTP := !r.seenHTTP
+	r.seenHTTP = true
+	if r.tr.Provider == "jsonld_firmographics" && isFirstHTTP {
+		if ws, ok := r.tr.Input["website"].(string); ok && ws != "" {
+			wantURL = canonicalJSONLDURL(ws)
+		}
+	}
+	if got := req.URL.String(); got != wantURL {
+		r.t.Errorf("%s: url\n got %s\nwant %s", r.tr.file, redact(got, r.tr.Secrets), wantURL)
 	}
 	gotH := map[string]string{}
 	for k, v := range req.Header {
@@ -251,6 +264,7 @@ func TestFirmoProviderTranscripts(t *testing.T) {
 		tr := tr
 		seen[tr.Provider]++
 		t.Run(tr.file, func(t *testing.T) {
+			resetJSONLDMemory()
 			p, ok := providers.Get(tr.Provider)
 			if !ok {
 				t.Fatalf("provider %q is not registered", tr.Provider)

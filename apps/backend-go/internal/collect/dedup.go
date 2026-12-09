@@ -7,6 +7,8 @@ import (
 	"unicode"
 
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/emailverify"
+	"github.com/debpalash/OpenGTM/apps/backend-go/internal/leadweb"
+	"github.com/debpalash/OpenGTM/apps/backend-go/internal/searchprofile"
 )
 
 // DedupThreshold is deduplicate_leads' default fuzzy threshold.
@@ -41,13 +43,33 @@ func Dedupe(leads []*Lead, threshold int) []*Lead {
 	}
 	sort.SliceStable(leads, func(i, j int) bool { return score(leads[i]) > score(leads[j]) })
 	var unique []*Lead
-	var seen []string
+	seen := map[string][]string{}
 	seenIDs := map[string]bool{}
 	identityOn := envFlag("COLLECT_DEDUP_DOMAIN_IDENTITY")
+	if !identityOn {
+		for _, l := range leads {
+			if l != nil && l.SearchProfile != nil && !l.SearchProfile.IsLegacyDefault {
+				identityOn = true
+				break
+			}
+		}
+	}
+	normForDedup := func(l *Lead) string {
+		if !identityOn {
+			return pyLower(l.Company)
+		}
+		cleaned, _ := searchprofile.CleanEntityCandidate(l.Company, or(l.Website, l.SourceURL), l.Source)
+		if cleaned != "" {
+			return pyLower(cleaned)
+		}
+		return pyLower(l.Company)
+	}
 	for _, l := range leads {
+		role := l.TargetType
 		dup := false
-		for _, name := range seen {
-			if TokenSortRatio(pyLower(l.Company), pyLower(name)) >= threshold {
+		cmpName := normForDedup(l)
+		for _, name := range seen[role] {
+			if TokenSortRatio(cmpName, name) >= threshold {
 				dup = true
 				break
 			}
@@ -58,7 +80,7 @@ func Dedupe(leads []*Lead, threshold int) []*Lead {
 		}
 		if !dup {
 			for _, k := range ids {
-				if seenIDs[k] {
+				if seenIDs[role+":"+k] {
 					dup = true
 					break
 				}
@@ -66,9 +88,9 @@ func Dedupe(leads []*Lead, threshold int) []*Lead {
 		}
 		if !dup {
 			unique = append(unique, l)
-			seen = append(seen, l.Company)
+			seen[role] = append(seen[role], cmpName)
 			for _, k := range ids {
-				seenIDs[k] = true
+				seenIDs[role+":"+k] = true
 			}
 		}
 	}
@@ -118,8 +140,8 @@ var sharedWebsiteHosts = setOf(
 // must stay attached when deriving the registrable domain.
 var secondLevelSuffixes = setOf(
 	"co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk", "ltd.uk", "plc.uk",
-	"com.au", "net.au", "org.au", "co.in", "net.in", "org.in", "co.nz", "co.za",
-	"com.br", "com.tr", "com.mx", "com.ar", "com.co", "co.id", "com.sg", "com.hk",
+	"com.au", "net.au", "org.au", "co.in", "net.in", "org.in", "ac.in", "edu.in", "gov.in", "res.in",
+	"co.nz", "co.za", "com.br", "com.tr", "com.mx", "com.ar", "com.co", "co.id", "com.sg", "com.hk",
 )
 
 // registrableDomain reduces a host to its registrable domain: apex domain plus one label
@@ -140,7 +162,7 @@ func registrableDomain(host string) string {
 		n = 3
 	}
 	reg := strings.Join(labels[len(labels)-n:], ".")
-	if sharedWebsiteHosts[reg] {
+	if sharedWebsiteHosts[reg] || leadweb.IsPlatformOrDirectoryDomain(host) || leadweb.IsPlatformOrDirectoryDomain(reg) {
 		return ""
 	}
 	return reg

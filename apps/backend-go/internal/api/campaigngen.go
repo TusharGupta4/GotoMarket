@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"net/http"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -14,6 +15,7 @@ import (
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/leadswrite"
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/tenancy"
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/wbcrud"
+	"github.com/debpalash/OpenGTM/apps/backend-go/internal/wsprofiles"
 )
 
 // POST /api/campaigns/generate (routers/campaigns.py generate_outreach): one LLM call per lead (first 10 ids),
@@ -54,7 +56,8 @@ func parseCampaignRequest(o *wbcrud.Obj) (campaignRequest, []httpx.FieldError) {
 	req := campaignRequest{}
 	req.LeadIDs = intList(o, "lead_ids", &errs)
 	// Python left these uncapped; each is spliced into up to 10 LLM prompts, so a cap bounds spend (plan 15 review M7).
-	req.ValueProposition = strField(o, "value_proposition", true, "", 0, maxValuePropChars, &errs)
+	// Optional when an approved Business Profile can supply it (Phase 1); still validated below.
+	req.ValueProposition = strField(o, "value_proposition", false, "", 0, maxValuePropChars, &errs)
 	req.Tone = strField(o, "tone", false, "professional", 0, maxToneChars, &errs)
 	req.ExtraContext = strField(o, "extra_context", false, "", 0, maxExtraContextChars, &errs)
 	return req, errs
@@ -128,6 +131,24 @@ func (h *llmRoutes) campaignGenerate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ws := h.wsID(r)
+	// Soft-default value proposition from approved Business Profile when the client omits it.
+	if strings.TrimSpace(req.ValueProposition) == "" && h.d.Pool != nil {
+		store := &wsprofiles.Store{Pool: h.d.Pool}
+		svc := &wsprofiles.Service{Store: store}
+		if biz, _, err := svc.LoadApprovedBusiness(r.Context(), ws); err == nil {
+			if vp := strings.TrimSpace(biz.ValueProposition); vp != "" {
+				req.ValueProposition = vp
+			} else if ol := strings.TrimSpace(biz.OneLiner); ol != "" {
+				req.ValueProposition = ol
+			} else if ps := strings.TrimSpace(biz.ProductSummary); ps != "" {
+				req.ValueProposition = ps
+			}
+		}
+	}
+	if strings.TrimSpace(req.ValueProposition) == "" {
+		httpx.ValidationError(w, httpx.FieldError{Type: "missing", Loc: []any{"body", "value_proposition"}, Msg: "Field required"})
+		return
+	}
 	ids := req.LeadIDs
 	if len(ids) > 10 {
 		ids = ids[:10]

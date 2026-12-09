@@ -59,18 +59,18 @@ type timeoutError struct{ d time.Duration }
 func (e *timeoutError) Error() string { return fmt.Sprintf("request timed out after %s", e.d) }
 
 func (c *Client) callOpenAI(ctx context.Context, p Provider, req CompleteRequest, temp float64) (string, error) {
-	out, contentEmpty, err := c.callOpenAIOnce(ctx, p, req, temp)
+	out, retryDisable, err := c.callOpenAIOnce(ctx, p, req, temp)
 	// Reasoning-server reliability: a thinking model that spent the whole
-	// token budget on its reasoning block answers with empty content. For
-	// custom_openai, retry once with thinking disabled (vLLM honours
-	// chat_template_kwargs.enable_thinking; other servers ignore the field).
-	// An explicit CUSTOM_OPENAI_DISABLE_THINKING already set skips the retry.
-	if err == nil && contentEmpty && p.ID == CustomOpenAIID && !hasDisableThinking(p.ExtraBody) {
-		c.o.Log.Debug("llm: custom_openai returned empty content; retrying with thinking disabled")
+	// token budget on its reasoning block answers with empty content (or
+	// truncates content at finish_reason="length" after spending tokens on
+	// reasoning). Retry once with provider-appropriate thinking suppression
+	// unless the caller/operator already suppressed it.
+	if err == nil && retryDisable && canDisableThinking(p.ID, p.ExtraBody) {
+		c.o.Log.Debug("llm: provider returned empty or reasoning-truncated content; retrying with thinking disabled", "provider", p.ID)
 		p2 := p
-		p2.ExtraBody = withDisableThinking(p.ExtraBody)
+		p2.ExtraBody = withDisableThinking(p.ID, p.ExtraBody)
 		out2, _, err2 := c.callOpenAIOnce(ctx, p2, req, temp)
-		if err2 != nil {
+		if err2 != nil || out2 == "" {
 			return out, err
 		}
 		return out2, nil
@@ -78,22 +78,75 @@ func (c *Client) callOpenAI(ctx context.Context, p Provider, req CompleteRequest
 	return out, err
 }
 
-func hasDisableThinking(extra map[string]any) bool {
-	tk, ok := extra["chat_template_kwargs"].(map[string]any)
+type disableThinkingRule struct {
+	section string
+	key     string
+	val     any
+}
+
+var disableThinkingRules = map[string]disableThinkingRule{
+	CustomOpenAIID: {section: "chat_template_kwargs", key: "enable_thinking", val: false},
+	OpenRouterID:   {section: "reasoning", key: "effort", val: "none"},
+}
+
+func canDisableThinking(providerID string, extra map[string]any) bool {
+	rule, ok := disableThinkingRules[providerID]
 	if !ok {
 		return false
 	}
-	v, ok := tk["enable_thinking"].(bool)
-	return ok && !v
+	sec, ok := extra[rule.section].(map[string]any)
+	if !ok {
+		return true
+	}
+	if providerID == OpenRouterID {
+		if enabled, ok := sec["enabled"].(bool); ok && !enabled {
+			return false
+		}
+	}
+	return sec[rule.key] != rule.val
 }
 
-func withDisableThinking(extra map[string]any) map[string]any {
-	out := map[string]any{}
+func withDisableThinking(providerID string, extra map[string]any) map[string]any {
+	rule, ok := disableThinkingRules[providerID]
+	if !ok {
+		return extra
+	}
+	out := make(map[string]any, len(extra)+1)
 	for k, v := range extra {
 		out[k] = v
 	}
-	out["chat_template_kwargs"] = map[string]any{"enable_thinking": false}
+	secOut := map[string]any{}
+	if existing, ok := extra[rule.section].(map[string]any); ok {
+		for k, v := range existing {
+			secOut[k] = v
+		}
+	}
+	secOut[rule.key] = rule.val
+	out[rule.section] = secOut
 	return out
+}
+
+func hasNonEmptyReasoning(v any) bool {
+	switch t := v.(type) {
+	case string:
+		return strings.TrimSpace(t) != ""
+	case []any:
+		return len(t) > 0
+	case map[string]any:
+		return len(t) > 0
+	default:
+		return false
+	}
+}
+
+func hasReasoningOutput(msgContent, reasoning, reasoningContent any, reasoningTokens float64) bool {
+	if reasoningTokens > 0 || hasNonEmptyReasoning(reasoning) || hasNonEmptyReasoning(reasoningContent) {
+		return true
+	}
+	if s, ok := msgContent.(string); ok {
+		return SanitizeReasoning(s) != s
+	}
+	return false
 }
 
 func (c *Client) callOpenAIOnce(ctx context.Context, p Provider, req CompleteRequest, temp float64) (string, bool, error) {
@@ -141,14 +194,19 @@ func (c *Client) callOpenAIOnce(ctx context.Context, p Provider, req CompleteReq
 	var data struct {
 		Error   json.RawMessage `json:"error"`
 		Choices []struct {
-			Message struct {
-				Content   any `json:"content"`
-				Reasoning any `json:"reasoning"`
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
+				Content          any `json:"content"`
+				Reasoning        any `json:"reasoning"`
+				ReasoningContent any `json:"reasoning_content"`
 			} `json:"message"`
 		} `json:"choices"`
 		Usage struct {
-			PromptTokens     float64 `json:"prompt_tokens"`
-			CompletionTokens float64 `json:"completion_tokens"`
+			PromptTokens            float64 `json:"prompt_tokens"`
+			CompletionTokens        float64 `json:"completion_tokens"`
+			CompletionTokensDetails struct {
+				ReasoningTokens float64 `json:"reasoning_tokens"`
+			} `json:"completion_tokens_details"`
 		} `json:"usage"`
 	}
 	jsonErr := json.Unmarshal(raw, &data)
@@ -189,18 +247,147 @@ func (c *Client) callOpenAIOnce(ctx context.Context, p Provider, req CompleteReq
 	})
 
 	if len(data.Choices) == 0 {
-		return "", false, nil
+		return "", true, nil
 	}
-	m := data.Choices[0].Message
-	if s, ok := m.Content.(string); ok && s != "" {
-		return strings.TrimSpace(s), false, nil
+	ch := data.Choices[0]
+	if text := extractMessageContent(ch.Message.Content); text != "" {
+		reasoningTruncated := ch.FinishReason == "length" && hasReasoningOutput(
+			ch.Message.Content,
+			ch.Message.Reasoning,
+			ch.Message.ReasoningContent,
+			data.Usage.CompletionTokensDetails.ReasoningTokens,
+		)
+		return text, reasoningTruncated, nil
 	}
-	if s, ok := m.Reasoning.(string); ok && s != "" {
-		// legacy fallback: some servers answer in `reasoning`; keep returning
-		// it, but the content field was empty (the reliability signal).
-		return strings.TrimSpace(s), true, nil
-	}
+	// Never fall back to message.reasoning / reasoning_content: internal
+	// chain-of-thought must never be returned as user-facing content or
+	// persisted into workbook enrichment values.
 	return "", true, nil
+}
+
+// extractMessageContent extracts user-facing text from an OpenAI-compatible
+// message.content field (string or list of text parts) and strips inline
+// reasoning blocks. Returns "" if no usable content remains.
+func extractMessageContent(content any) string {
+	var raw string
+	switch v := content.(type) {
+	case string:
+		raw = v
+	case []any:
+		var b strings.Builder
+		for _, item := range v {
+			part, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			typ, _ := part["type"].(string)
+			if typ != "" && typ != "text" {
+				continue
+			}
+			if txt, ok := part["text"].(string); ok {
+				b.WriteString(txt)
+			}
+		}
+		raw = b.String()
+	default:
+		return ""
+	}
+	return strings.TrimSpace(SanitizeReasoning(raw))
+}
+
+// asciiLowerBytes returns a byte-for-byte ASCII-lowercased copy of s. Because
+// non-ASCII bytes (>= 0x80) are untouched, len(out) == len(s) always holds,
+// preventing Unicode byte-offset desynchronization (e.g. U+0130 'İ').
+func asciiLowerBytes(s string) []byte {
+	b := make([]byte, len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		b[i] = c
+	}
+	return b
+}
+
+func isASCIIWS(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+// matchReasoningTag inspects low[i:] (starting at '<') for a reasoning tag:
+// <think>, </think>, <thinking>, </thinking>, <thought>, </thought> with
+// optional ASCII whitespace inside the angle brackets (e.g. "<think >",
+// "</think >", "< think\n>"). Returns (isClose, nextIndex, matched).
+func matchReasoningTag(low []byte, i int) (isClose bool, next int, ok bool) {
+	n := len(low)
+	if i >= n || low[i] != '<' {
+		return false, 0, false
+	}
+	j := i + 1
+	for j < n && isASCIIWS(low[j]) {
+		j++
+	}
+	if j < n && low[j] == '/' {
+		isClose = true
+		j++
+		for j < n && isASCIIWS(low[j]) {
+			j++
+		}
+	}
+	nameStart := j
+	for j < n && low[j] >= 'a' && low[j] <= 'z' {
+		j++
+	}
+	name := string(low[nameStart:j])
+	if name != "think" && name != "thinking" && name != "thought" {
+		return false, 0, false
+	}
+	for j < n && isASCIIWS(low[j]) {
+		j++
+	}
+	if j >= n || low[j] != '>' {
+		return false, 0, false
+	}
+	return isClose, j + 1, true
+}
+
+// SanitizeReasoning removes inline reasoning blocks (<think>...</think>,
+// <thinking>...</thinking>, <thought>...</thought>, including nested blocks,
+// multiple blocks, whitespace variants such as "<think >" / "</think >", and
+// unclosed trailing blocks). If an orphan closing tag (e.g. "</think>" without
+// an opening tag, produced when a chat template prefills "<think>") appears,
+// all preceding content is treated as leaked reasoning and discarded.
+func SanitizeReasoning(s string) string {
+	if s == "" || strings.IndexByte(s, '<') < 0 {
+		return s
+	}
+	low := asciiLowerBytes(s)
+	var out strings.Builder
+	depth := 0
+	for i := 0; i < len(s); {
+		if low[i] == '<' {
+			if isClose, next, ok := matchReasoningTag(low, i); ok {
+				if isClose {
+					if depth > 0 {
+						depth--
+					} else {
+						// Orphan closing tag: everything emitted before this tag
+						// was internal reasoning prefilled without an opening tag.
+						out.Reset()
+					}
+				} else {
+					depth++
+				}
+				i = next
+				continue
+			}
+		}
+		if depth == 0 {
+			out.WriteByte(s[i])
+		}
+		i++
+	}
+	return out.String()
 }
 
 // wrapTransportErr maps a failed request to a short error: an exceeded

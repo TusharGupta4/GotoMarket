@@ -463,8 +463,9 @@ func (f *fakeSearcher) Search(_ context.Context, q string, max int) ([]SearchHit
 	var out []SearchHit
 	for _, r := range rs {
 		title, _ := r["title"].(string)
+		href, _ := r["href"].(string)
 		body, _ := r["body"].(string)
-		out = append(out, SearchHit{Title: title, Body: body})
+		out = append(out, SearchHit{Title: title, Href: href, Body: body})
 	}
 	return out, nil
 }
@@ -489,9 +490,15 @@ func TestLeadEnrichVectors(t *testing.T) {
 	// route saves it (deviation). The recorded non-copy cases with data (and the two that model Python-only
 	// failure shapes) therefore do not apply.
 	skip := map[string]string{
-		"scrape_found":        "Python bug: compared the lead with itself",
-		"scrape_empty_result": "provider seam has no empty-result shape",
-		"scrape_raises":       "provider failures are Output.Error, not exceptions",
+		"scrape_found":                     "Python bug: compared the lead with itself",
+		"scrape_empty_result":              "provider seam has no empty-result shape",
+		"scrape_raises":                    "provider failures are Output.Error, not exceptions",
+		"web_research_ok":                  "Phase 1 Task 1: grounded live-evidence prompt + usage tracking + no 2000-rune truncation (covered by leadenrich_research_test.go)",
+		"web_research_default_action":      "Phase 1 Task 1: grounded live-evidence prompt + usage tracking (covered by leadenrich_research_test.go)",
+		"web_research_no_content_no_save":  "Phase 1 Task 1: grounded live-evidence prompt (covered by leadenrich_research_test.go)",
+		"web_research_no_done":             "Phase 1 Task 1: grounded live-evidence prompt (covered by leadenrich_research_test.go)",
+		"web_research_http_error":          "Phase 1 Task 1: grounded live-evidence prompt (covered by leadenrich_research_test.go)",
+		"web_research_trailing_slash_base": "Phase 1 Task 1: grounded live-evidence prompt (covered by leadenrich_research_test.go)",
 	}
 	for i, c := range v.Cases {
 		if c.Inputs == nil {
@@ -735,7 +742,7 @@ func TestExtractPhoneAndSSEEncoding(t *testing.T) {
 
 func providersOutputValue(v any) providers.Output { return providers.Output{Value: v} }
 
-// llmRoutePatterns is the route table of the four LLM-backed routes (registered behind GO_LLM_ROUTES_ENABLED);
+// llmRoutePatterns is the route table of the five LLM-backed routes (registered behind GO_LLM_ROUTES_ENABLED);
 // the coverage tests of the areas they belong to count them as ported.
 func llmRoutePatterns(t *testing.T) map[string]bool {
 	t.Helper()
@@ -756,13 +763,13 @@ func llmRoutePatterns(t *testing.T) map[string]bool {
 func TestLLMRoutePatterns(t *testing.T) {
 	got := llmRoutePatterns(t)
 	for _, p := range []string{"POST /api/campaigns/generate", "POST /api/v2/workbooks/{workbook_id}/generate-column",
-		"GET /api/workbooks/meta/provider-accuracy", "POST /api/lead/{lead_id}/enrich"} {
+		"GET /api/workbooks/meta/provider-accuracy", "POST /api/lead/{lead_id}/enrich", "GET /api/lead/{lead_id}/intelligence", "GET /api/lead/{lead_id}/intelligence-timeline"} {
 		if !got[p] {
 			t.Errorf("missing %s", p)
 		}
 	}
-	if len(got) != 4 {
-		t.Errorf("%d routes, want 4", len(got))
+	if len(got) != 6 {
+		t.Errorf("%d routes, want 6", len(got))
 	}
 }
 
@@ -784,8 +791,8 @@ func TestRegisterLLMRoutesFlagOff(t *testing.T) {
 			}
 			return ""
 		}})
-	if n := len(r.Patterns()); n != 4 {
-		t.Errorf("%d routes registered with the flag on, want 4", n)
+	if n := len(r.Patterns()); n != 6 {
+		t.Errorf("%d routes registered with the flag on, want 6", n)
 	}
 }
 

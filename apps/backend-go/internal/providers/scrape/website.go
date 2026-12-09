@@ -3,10 +3,7 @@ package scrape
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"io"
 	"math"
-	"mime"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -19,7 +16,6 @@ import (
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
 
-	"github.com/debpalash/OpenGTM/apps/backend-go/internal/egress"
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/leadweb"
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/providers"
 )
@@ -60,6 +56,7 @@ func (websiteScraper) enrich(ctx context.Context, _ *http.Client, _ func() (stri
 	f := providers.NewObj()
 	if len(data.Emails) > 0 {
 		f.Set("email", data.Emails[0])
+		f.Set("email_confidence", "discovered")
 		if len(data.Emails) > 1 {
 			f.Set("secondary_emails", strings.Join(data.Emails[1:min(3, len(data.Emails))], "|"))
 		}
@@ -91,19 +88,23 @@ func (websiteScraper) enrich(ctx context.Context, _ *http.Client, _ func() (stri
 // ── deep_scraper.py ────────────────────────────────────────────────────────
 
 var (
-	dsPages = []string{"/", "/about", "/about-us", "/about-us/", "/contact", "/contact-us", "/team", "/our-team",
-		"/leadership", "/people", "/management", "/careers", "/jobs", "/privacy"}
+	// dsSeedPaths supplies fallback discovery paths to leadweb.CrawlSite for
+	// sites without sitemaps or crawlable navigation menus. Legal/privacy
+	// paths are intentionally omitted.
+	dsSeedPaths = []string{
+		"/about", "/about-us", "/contact", "/contact-us",
+		"/team", "/our-team", "/leadership", "/people", "/management",
+		"/careers", "/jobs",
+		"/products", "/services", "/solutions", "/customers", "/case-studies", "/integrations",
+	}
 	dsSize = []struct {
 		re   *regexp.Regexp
 		kind string
 	}{
+		{pyRe(`(?i)(\d+)\s*-\s*(\d+)\s*(?:employees|people)`), "range"},
 		{pyRe(`(?i)(\d[\d,]+)\+?\s*(?:employees|team members|people|staff|professionals)`), "count"},
 		{pyRe(`(?i)(?:team|staff|employees?)\s*(?:of|:)\s*(\d[\d,]+)`), "count"},
 		{pyRe(`(?i)(?:over|more than|approximately|about|~)\s*(\d[\d,]+)\s*(?:employees|people|team)`), "count"},
-		{pyRe(`(?i)(\d+)\s*-\s*(\d+)\s*(?:employees|people)`), "range"},
-		{pyRe(`(?i)(?:small|startup|early.?stage)`), "1-10"},
-		{pyRe(`(?i)(?:mid.?size|medium|growing)`), "11-50"},
-		{pyRe(`(?i)(?:large|enterprise|global)`), "200+"},
 	}
 	dsYear = []*regexp.Regexp{
 		pyRe(`(?i)(?:founded|established|since|started|incorporated|est\.?)\s*(?:in\s*)?(\d{4})`),
@@ -331,6 +332,64 @@ func structured(doc *html.Node) *providers.Obj {
 	return data
 }
 
+// dsHeadingStopwords are common section heading, navigation, and marketing words
+// that must never be treated as a person's name.
+var dsHeadingStopwords = map[string]bool{
+	"about": true, "behind": true, "blog": true, "build": true, "built": true, "careers": true,
+	"code": true, "company": true, "contact": true, "discover": true, "explore": true, "features": true,
+	"for": true, "from": true, "get": true, "how": true, "human": true, "humans": true, "in": true,
+	"into": true, "join": true, "learn": true, "login": true, "meet": true, "more": true, "news": true,
+	"of": true, "our": true, "platform": true, "press": true, "pricing": true, "privacy": true,
+	"product": true, "products": true, "read": true, "see": true, "services": true, "sign": true,
+	"solutions": true, "start": true, "support": true, "team": true, "terms": true, "the": true,
+	"view": true, "welcome": true, "what": true, "when": true, "where": true, "why": true, "with": true,
+	"your": true,
+}
+
+var dsNameParticles = map[string]bool{
+	"al": true, "da": true, "de": true, "del": true, "di": true, "el": true,
+	"la": true, "le": true, "mc": true, "van": true, "von": true,
+}
+
+// isPlausiblePersonName checks that s looks like a real person's name (2-4
+// properly capitalized name tokens) rather than an HTML heading, navigation
+// label, or marketing phrase (e.g. "Meet the teambehind Linear",
+// "DigitalOcean in the news", "The Humans Behind the Code").
+func isPlausiblePersonName(s string) bool {
+	if s == "" || runeLen(s) > 60 || !strings.Contains(s, " ") {
+		return false
+	}
+	parts := pySplit(s)
+	if len(parts) < 2 || len(parts) > 4 {
+		return false
+	}
+	if containsAny(strings.ToLower(s), dsNoise) {
+		return false
+	}
+	for i, w := range parts {
+		if runeLen(w) > 20 {
+			return false
+		}
+		low := strings.ToLower(w)
+		if dsHeadingStopwords[low] {
+			return false
+		}
+		first, _ := utf8.DecodeRuneInString(w)
+		if i > 0 && i < len(parts)-1 && dsNameParticles[low] {
+			continue
+		}
+		if !unicode.IsUpper(first) {
+			return false
+		}
+		for _, r := range w {
+			if !unicode.IsLetter(r) && r != '-' && r != '\'' && r != '.' && r != '’' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // teamMembers is _extract_team_members.
 func teamMembers(doc *html.Node, text string) []teamMember {
 	var people []teamMember
@@ -344,14 +403,7 @@ func teamMembers(doc *html.Node, text string) []teamMember {
 				continue
 			}
 			name := getText(nameEl, "", true)
-			if name == "" || runeLen(name) > 60 || len(pySplit(name)) < 2 {
-				continue
-			}
-			if containsAny(strings.ToLower(name), dsNoise) {
-				continue
-			}
-			first, _ := utf8.DecodeRuneInString(name)
-			if !unicode.IsUpper(first) || !strings.Contains(name, " ") {
+			if !isPlausiblePersonName(name) {
 				continue
 			}
 			title := ""
@@ -371,11 +423,13 @@ func teamMembers(doc *html.Node, text string) []teamMember {
 					}
 				}
 			}
+			// Require a supporting role/title so untitled section headings are
+			// never promoted as contact people.
+			if title == "" {
+				continue
+			}
 			if !seen[strings.ToLower(name)] {
 				seen[strings.ToLower(name)] = true
-				if title == "" {
-					title = "N/A"
-				}
 				people = append(people, teamMember{name, title})
 			}
 		}
@@ -383,7 +437,7 @@ func teamMembers(doc *html.Node, text string) []teamMember {
 	if len(people) < 3 {
 		for _, m := range dsInlineRe.FindAllStringSubmatch(text, -1) {
 			name, title := pyStrip(m[1]), pyStrip(m[2])
-			if !seen[strings.ToLower(name)] && len(pySplit(name)) >= 2 {
+			if isPlausiblePersonName(name) && title != "" && !seen[strings.ToLower(name)] {
 				seen[strings.ToLower(name)] = true
 				people = append(people, teamMember{name, title})
 			}
@@ -453,76 +507,14 @@ func industryFromMeta(doc *html.Node) string {
 	return ""
 }
 
-// errTooManyRedirects ends a guarded fetch (url_guard.guarded_get).
-var errTooManyRedirects = errors.New("too many redirects")
-
 const deepPageCap = 2 << 20
 
-// guardedGet is url_guard.guarded_get over the caller's strict egress client:
-// redirects are followed by hand (at most six), every hop re-checked with the
-// egress URL guard (the client also refuses private addresses at dial time).
-func guardedGet(ctx context.Context, c *http.Client, rawURL string, hdr map[string]string) (int, string, string, error) {
-	cc := *c
-	cc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	cur := rawURL
-	for hop := 0; hop <= 6; hop++ {
-		if err := egress.CheckURL(cur, true); err != nil {
-			return 0, "", "", err
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, cur, nil)
-		if err != nil {
-			return 0, "", "", err
-		}
-		for k, v := range hdr {
-			req.Header.Set(k, v)
-		}
-		resp, err := cc.Do(req)
-		if err != nil {
-			return 0, "", "", err
-		}
-		body, rerr := io.ReadAll(io.LimitReader(resp.Body, deepPageCap))
-		_ = resp.Body.Close()
-		switch resp.StatusCode {
-		case 301, 302, 303, 307, 308:
-			loc := resp.Header.Get("Location")
-			if loc == "" {
-				return resp.StatusCode, resp.Header.Get("Content-Type"), string(body), rerr
-			}
-			base, err := url.Parse(cur)
-			if err != nil {
-				return 0, "", "", err
-			}
-			next, err := base.Parse(loc)
-			if err != nil {
-				return 0, "", "", err
-			}
-			cur = next.String()
-			continue
-		}
-		return resp.StatusCode, resp.Header.Get("Content-Type"), decodeBody(body, resp.Header.Get("Content-Type")), rerr
+func urlPathOf(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Path == "" {
+		return "/"
 	}
-	return 0, "", "", errTooManyRedirects
-}
-
-// decodeBody is httpx's response.text for UTF-8 and Latin-1 pages.
-func decodeBody(b []byte, ctype string) string {
-	if _, params, err := mime.ParseMediaType(ctype); err == nil {
-		switch strings.ToLower(params["charset"]) {
-		case "iso-8859-1", "latin-1", "latin1":
-			r := make([]rune, len(b))
-			for i, c := range b {
-				r[i] = rune(c)
-			}
-			return string(r)
-		}
-	}
-	return strings.ToValidUTF8(string(b), "�")
-}
-
-var deepHeaders = map[string]string{
-	"User-Agent":      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-	"Accept":          "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-	"Accept-Language": "en-US,en;q=0.9",
+	return strings.ToLower(u.Path)
 }
 
 func dsEmailRank(e string) int {
@@ -591,7 +583,9 @@ func (p deepScraper) Enrich(ctx context.Context, c *http.Client, key func() (str
 		return fail(in, "No website URL available"), nil
 	}
 	if c == nil {
-		return fail(in, errNoWeb), nil
+		if _, ok := current().Fetch.(*leadweb.Fetcher); !ok {
+			return fail(in, errNoWeb), nil
+		}
 	}
 	return deepMemory.remember(ctx, normalizeWebsiteURL(website), in, func() (providers.Output, error) {
 		return p.enrich(ctx, c, key, in)
@@ -609,6 +603,37 @@ func (p deepScraper) enrich(ctx context.Context, c *http.Client, _ func() (strin
 	}
 	base := normalizeWebsiteURL(website)
 	domain := bareDomain(base, false)
+
+	// Prefer the configured *leadweb.Fetcher (which carries browser-service
+	// escalation, rate limiting, and egress allowlists); fall back to an
+	// HTTP-only Fetcher backed by the caller's strict egress *http.Client.
+	var fetcher *leadweb.Fetcher
+	if fe, ok := current().Fetch.(*leadweb.Fetcher); ok && fe != nil {
+		fetcher = fe
+	} else if c != nil {
+		fetcher = leadweb.NewFetcher(nil, nil, nil, "", nil)
+		fetcher.SetRawHTTP(c)
+	}
+	if fetcher == nil {
+		return fail(in, errNoWeb), nil
+	}
+
+	crawlCtx := leadweb.WithWorkspace(ctx, providers.WorkspaceFrom(ctx))
+	siteBudget := max(45*time.Second, time.Duration(maxPages)*timeout)
+	crawl := leadweb.CrawlSite(crawlCtx, fetcher, base, leadweb.CrawlOptions{
+		MaxPages:       maxPages,
+		MaxDepth:       2,
+		MaxPerCategory: max(maxPages, 3),
+		Concurrency:    2,
+		PerPageTimeout: timeout,
+		SiteBudget:     siteBudget,
+		MaxPageBytes:   deepPageCap,
+		SeedPaths:      dsSeedPaths,
+	})
+	if cerr := ctx.Err(); cerr != nil {
+		return providers.Output{}, cerr
+	}
+
 	fields := providers.NewObj()
 	setdefault := func(k string, v any) {
 		if _, ok := fields.Get(k); !ok {
@@ -620,28 +645,15 @@ func (p deepScraper) enrich(ctx context.Context, c *http.Client, _ func() (strin
 	var team []teamMember
 	st := providers.NewObj()
 	var all strings.Builder
-	fetched := 0
-	for _, path := range dsPages {
-		if fetched >= maxPages {
-			break
-		}
-		pctx, cancel := context.WithTimeout(ctx, timeout)
-		status, ctype, body, err := guardedGet(pctx, c, base+path, deepHeaders)
-		cancel()
-		if cerr := ctx.Err(); cerr != nil {
-			return providers.Output{}, cerr
-		}
-		if err != nil || status != 200 {
-			continue
-		}
-		if !strings.Contains(ctype, "text/html") && !strings.Contains(ctype, "application/xhtml") {
-			continue
-		}
-		fetched++
-		doc := parseHTML(trunc(body, 300_000))
+	fetched := len(crawl.Pages)
+
+	for _, page := range crawl.Pages {
+		doc := parseHTML(trunc(page.RawHTML, 300_000))
 		pageText := getText(doc, " ", true)
 		all.WriteString(" " + pageText)
-		if path == "/" {
+		pagePath := urlPathOf(page.SourceURL)
+		isHome := page.Depth == 0 || pagePath == "/"
+		if isHome {
 			sd := structured(doc)
 			for _, k := range sd.Keys() {
 				v, _ := sd.Get(k)
@@ -649,27 +661,36 @@ func (p deepScraper) enrich(ctx context.Context, c *http.Client, _ func() (strin
 			}
 		}
 		hrefs := anchorsWithHref(doc)
+		// Legal/privacy pages frequently carry parent-company footers and social
+		// links (e.g. ActiveCampaign on Postmark); never attribute those to the
+		// target company.
+		isLegalPage := strings.Contains(pagePath, "/privacy") || strings.Contains(pagePath, "/terms") || strings.Contains(pagePath, "/legal")
 		for _, h := range hrefs {
 			if strings.HasPrefix(h, "mailto:") {
+				if isLegalPage {
+					continue
+				}
 				e := pyStrip(strings.SplitN(strings.ReplaceAll(h, "mailto:", ""), "?", 2)[0])
-				if e != "" && strings.Contains(e, "@") {
+				if leadweb.IsPlausibleEmail(e) {
 					emails = append(emails, e)
 				}
 			} else if strings.HasPrefix(h, "tel:") {
 				ph := dsTelKeep.ReplaceAllString(pyStrip(strings.ReplaceAll(h, "tel:", "")), "")
-				if ph != "" && runeLen(digitsOnly(ph)) >= 7 {
+				if leadweb.IsPlausiblePhone(ph) {
 					phones = append(phones, ph)
 				}
 			}
 		}
-		for _, e := range dsEmailRe.FindAllString(pageText, -1) {
-			if !containsAny(strings.ToLower(e), dsEmailJunk) {
-				emails = append(emails, e)
+		if !isLegalPage {
+			for _, e := range dsEmailRe.FindAllString(pageText, -1) {
+				if leadweb.IsPlausibleEmail(e) {
+					emails = append(emails, e)
+				}
 			}
 		}
 		keepPhone := func(m string) {
 			m = pyStrip(m)
-			if n := runeLen(digitsOnly(m)); n >= 7 && n <= 15 {
+			if leadweb.IsPlausiblePhone(m) {
 				phones = append(phones, m)
 			}
 		}
@@ -682,27 +703,29 @@ func (p deepScraper) enrich(ctx context.Context, c *http.Client, _ func() (strin
 		for _, m := range dsPhone3.FindAllString(pageText, -1) {
 			keepPhone(m)
 		}
-		for _, h := range hrefs {
-			hl := strings.ToLower(h)
-			key := ""
-			switch {
-			case strings.Contains(hl, "linkedin.com/company") || strings.Contains(hl, "linkedin.com/in/"):
-				key = "linkedin"
-			case (strings.Contains(hl, "twitter.com/") || strings.Contains(hl, "x.com/")) && !strings.Contains(hl, "/intent/"):
-				key = "twitter"
-			case strings.Contains(hl, "facebook.com/") && !strings.Contains(hl, "facebook.com/sharer"):
-				key = "facebook"
-			case strings.Contains(hl, "instagram.com/") && !strings.Contains(hl, "instagram.com/p/"):
-				key = "instagram"
-			}
-			if _, has := social[key]; key != "" && !has {
-				social[key] = h
+		if !isLegalPage {
+			for _, h := range hrefs {
+				hl := strings.ToLower(h)
+				key := ""
+				switch {
+				case strings.Contains(hl, "linkedin.com/company"):
+					key = "linkedin"
+				case (strings.Contains(hl, "twitter.com/") || strings.Contains(hl, "x.com/")) && !strings.Contains(hl, "/intent/"):
+					key = "twitter"
+				case strings.Contains(hl, "facebook.com/") && !strings.Contains(hl, "facebook.com/sharer"):
+					key = "facebook"
+				case strings.Contains(hl, "instagram.com/") && !strings.Contains(hl, "instagram.com/p/"):
+					key = "instagram"
+				}
+				if _, has := social[key]; key != "" && !has {
+					social[key] = h
+				}
 			}
 		}
-		if containsAny(path, []string{"/team", "/leadership", "/people", "/management", "/about"}) {
+		if page.Category == leadweb.CatAbout || containsAny(pagePath, []string{"/team", "/leadership", "/people", "/management", "/about"}) {
 			team = append(team, teamMembers(doc, pageText)...)
 		}
-		if path == "/" {
+		if isHome {
 			if m := metaByAttr(doc, "name", "description"); m != nil {
 				if c, _ := attr(m, "content"); c != "" {
 					setdefault("description", trunc(c, 500))
@@ -722,10 +745,19 @@ func (p deepScraper) enrich(ctx context.Context, c *http.Client, _ func() (strin
 	seenE := map[string]bool{}
 	var uniqE []string
 	for _, e := range emails {
-		if l := strings.ToLower(e); !seenE[l] {
-			seenE[l] = true
-			uniqE = append(uniqE, l)
+		l := strings.TrimRight(strings.ToLower(e), ".")
+		if !leadweb.IsPlausibleEmail(l) || seenE[l] {
+			continue
 		}
+		// Avoid attributing parent-company or third-party emails (e.g.
+		// info@activecampaign.com on postmarkapp.com) to the target company.
+		if domain != "" {
+			if _, edom, ok := strings.Cut(l, "@"); ok && !leadweb.SameOrganizationDomain(edom, domain) {
+				continue
+			}
+		}
+		seenE[l] = true
+		uniqE = append(uniqE, l)
 	}
 	seenP := map[string]bool{}
 	var uniqP []string
@@ -736,15 +768,17 @@ func (p deepScraper) enrich(ctx context.Context, c *http.Client, _ func() (strin
 		}
 	}
 	get := func(k string) any { v, _ := st.Get(k); return v }
-	if truthy(get("email")) {
-		fields.Set("email", get("email"))
+	if s, ok := get("email").(string); ok && leadweb.IsPlausibleEmail(s) {
+		fields.Set("email", strings.TrimRight(strings.ToLower(pyStrip(s)), "."))
+		fields.Set("email_confidence", "discovered")
 	} else if len(uniqE) > 0 {
 		ranked := append([]string(nil), uniqE...)
 		sort.SliceStable(ranked, func(i, j int) bool { return dsEmailRank(ranked[i]) < dsEmailRank(ranked[j]) })
 		fields.Set("email", strings.TrimRight(ranked[0], "."))
+		fields.Set("email_confidence", "discovered")
 	}
-	if truthy(get("phone")) {
-		fields.Set("phone", get("phone"))
+	if s, ok := get("phone").(string); ok && leadweb.IsPlausiblePhone(s) {
+		fields.Set("phone", pyStrip(s))
 	} else if len(uniqP) > 0 {
 		fields.Set("phone", uniqP[0])
 	}
@@ -803,15 +837,7 @@ func (p deepScraper) enrich(ctx context.Context, c *http.Client, _ func() (strin
 		fields.Set("decision_makers", pyDumps(list, true))
 		fields.Set("contact_person", uniqT[0].name)
 		fields.Set("contact_title", uniqT[0].title)
-		if _, has := fields.Get("email"); domain != "" && !has {
-			if parts := pySplit(uniqT[0].name); len(parts) >= 2 {
-				first, last := strings.ToLower(pyStrip(parts[0])), strings.ToLower(pyStrip(parts[len(parts)-1]))
-				if first != "" && last != "" {
-					fields.Set("email", first+"."+last+"@"+domain)
-					setdefault("email_confidence", "pattern_guess")
-				}
-			}
-		}
+		// Never fabricate or promote guessed emails (pattern_guess) into contact fields.
 	}
 	if fields.Len() > 0 {
 		return result(in, fields, 0.70, ""), nil

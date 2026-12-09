@@ -269,6 +269,65 @@ async def test_extract_place_tel_link():
     assert (await google_maps.extract_place(page)).phone == "+1 555 0100"
 
 
+async def test_extract_cards_fast_returns_places_without_clicking():
+    class FastPage(MapsPage):
+        async def evaluate(self, _script, max_results):
+            return [
+                {
+                    "name": "Nirma University",
+                    "address": "SG Highway, Ahmedabad",
+                    "phone": "+91 79 7165 2000",
+                    "website": "https://nirmauni.ac.in",
+                    "rating": "4.4",
+                    "category": "University",
+                }
+            ][:max_results]
+
+    places = await google_maps.extract_cards_fast(FastPage({}), 10)
+    assert len(places) == 1
+    assert places[0].name == "Nirma University"
+    assert places[0].website == "https://nirmauni.ac.in"
+
+
+def test_extract_cards_fast_rejects_google_redirect_and_ad_urls():
+    """Official website candidates must never be Google redirect/ad URLs."""
+    assert google_maps.is_official_website_candidate("https://nirmauni.ac.in") is True
+    assert google_maps.is_official_website_candidate("https://mu.ac.in/admissions") is True
+    assert google_maps.sanitize_maps_website("https://www.google.com/url?q=https://evil.example") == ""
+    assert google_maps.sanitize_maps_website("https://googleadservices.com/pagead/aclk?sa=L") == ""
+    assert google_maps.sanitize_maps_website("https://www.google.com/maps/place/Foo") == ""
+    assert google_maps.sanitize_maps_website("https://www.google.com/aclk?sa=l") == ""
+    assert google_maps.sanitize_maps_website("https://reva.edu.in") == "https://reva.edu.in"
+
+
+async def test_extract_cards_fast_strips_google_redirect_websites():
+    class FastPage:
+        async def evaluate(self, _script, max_results):
+            return [
+                {
+                    "name": "Fake Ad Uni",
+                    "address": "Mumbai",
+                    "phone": "",
+                    "website": "https://www.google.com/url?q=https://spam.example",
+                    "rating": "4.0",
+                    "category": "University",
+                },
+                {
+                    "name": "Real University",
+                    "address": "Pune",
+                    "phone": "",
+                    "website": "https://realuni.ac.in",
+                    "rating": "4.5",
+                    "category": "University",
+                },
+            ][:max_results]
+
+    places = await google_maps.extract_cards_fast(FastPage(), 10)
+    by_name = {p.name: p for p in places}
+    assert by_name["Fake Ad Uni"].website == ""
+    assert by_name["Real University"].website == "https://realuni.ac.in"
+
+
 # ── justdial ─────────────────────────────────────────────────────────
 
 JD_HTML = """

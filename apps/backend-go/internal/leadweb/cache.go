@@ -56,13 +56,24 @@ func NewCache(ttl, emptyTTL time.Duration, maxEntries int) *Cache {
 // CacheKey is legacy make_key: sha1 of "salt|method|normalised query|max|backends"
 // where the query is stripped, case-folded and whitespace-collapsed. salt is
 // the workspace id ("" = shared entry); maxResults < 0 renders as Python None.
+// Offset 0 preserves the legacy key bytes (vector parity).
 func CacheKey(salt, method, query string, maxResults int, backends string) string {
+	return CacheKeyOffset(salt, method, query, maxResults, 0, backends)
+}
+
+// CacheKeyOffset is CacheKey with an optional SERP pagination offset.
+// When offset > 0 the digest includes "|off=<offset>" so pages do not collide.
+func CacheKeyOffset(salt, method, query string, maxResults, offset int, backends string) string {
 	norm := strings.Join(strings.FieldsFunc(cases.Fold().String(pyStrip(query)), pyIsSpace), " ")
 	n := "None"
 	if maxResults >= 0 {
 		n = strconv.Itoa(maxResults)
 	}
-	sum := sha1.Sum([]byte(salt + "|" + method + "|" + norm + "|" + n + "|" + backends)) //nolint:gosec
+	payload := salt + "|" + method + "|" + norm + "|" + n + "|" + backends
+	if offset > 0 {
+		payload += "|off=" + strconv.Itoa(offset)
+	}
+	sum := sha1.Sum([]byte(payload)) //nolint:gosec
 	return hex.EncodeToString(sum[:])
 }
 

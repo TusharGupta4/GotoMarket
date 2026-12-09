@@ -29,7 +29,9 @@ const RecordsPage = lazy(() => import("@/pages/records"))
 const LeadsPage = lazy(() => import("@/pages/leads"))
 const AudiencesPage = lazy(() => import("@/pages/audiences"))
 const LeadDetailPage = lazy(() => import("@/pages/lead-detail"))
+const DiscoverPage = lazy(() => import("@/pages/discover"))
 const SearchPage = lazy(() => import("@/pages/search"))
+const CollectPage = lazy(() => import("@/pages/collect"))
 const AgentsPage = lazy(() => import("@/pages/agents"))
 const TaskDetailPage = lazy(() => import("@/pages/task-detail"))
 const CampaignsPage = lazy(() => import("@/pages/campaigns"))
@@ -197,7 +199,10 @@ function AppContent() {
             <Route path="/workbooks/:id" element={<div className="h-full overflow-hidden"><WorkbookEditorPage /></div>} />
             <Route path="/workbooks" element={<WorkbooksPage />} />
             <Route path="/templates" element={<TemplatesPage />} />
-            <Route path="/search/*" element={<SearchPage />} />
+            <Route path="/search/*" element={<DiscoverPage />} />
+            <Route path="/collect/*" element={<DiscoverPage />} />
+            <Route path="/search/legacy" element={<SearchPage />} />
+            <Route path="/collect/legacy" element={<CollectPage />} />
             <Route path="/agents/:jobId" element={<TaskDetailPage />} />
             <Route path="/agents" element={<AgentsPage />} />
             <Route path="/outreach/*" element={<OutreachPage />} />

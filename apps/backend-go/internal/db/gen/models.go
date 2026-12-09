@@ -87,6 +87,24 @@ type AudienceSchedule struct {
 	UpdatedAt     pgtype.Timestamp
 }
 
+type BusinessDocument struct {
+	ID                 pgtype.UUID
+	WorkspaceID        string
+	BusinessProfileID  pgtype.UUID
+	ProductID          pgtype.Text
+	ModuleID           pgtype.Text
+	Filename           string
+	ContentType        string
+	ByteSize           int64
+	Sha256             string
+	StoragePath        string
+	ExtractedCharCount int32
+	ExtractionStatus   string
+	ErrorMessage       string
+	CreatedAt          pgtype.Timestamptz
+	UpdatedAt          pgtype.Timestamptz
+}
+
 type CellTrace struct {
 	ID           int32
 	WorkbookID   string
@@ -1340,6 +1358,24 @@ type WorkspaceOidcIdentity struct {
 	UserID      int32
 	Email       string
 	CreatedAt   float64
+}
+
+type WorkspaceProfile struct {
+	ID                    pgtype.UUID
+	WorkspaceID           string
+	Kind                  string
+	Name                  string
+	Version               int32
+	Status                string
+	StaleContext          bool
+	ScopeKey              string
+	ProductID             pgtype.Text
+	ModuleID              pgtype.Text
+	ParentBusinessVersion pgtype.Int4
+	Data                  []byte
+	ApprovedAt            pgtype.Timestamptz
+	CreatedAt             pgtype.Timestamptz
+	UpdatedAt             pgtype.Timestamptz
 }
 
 type WorkspaceScimGroup struct {

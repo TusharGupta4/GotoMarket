@@ -3,7 +3,10 @@ package leadweb
 import (
 	"context"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/browserclient"
 )
@@ -139,6 +142,74 @@ func TestFetchCircuitBreaker(t *testing.T) {
 	res := f.Fetch(context.Background(), "https://acme.in/", FetchOptions{})
 	if res.Error != "Circuit breaker tripped for acme.in" || len(fb.renders) != 0 {
 		t.Fatalf("%+v", res)
+	}
+}
+
+func TestFetchConcurrentWaiterExitsPromptlyOnBreakerTrip(t *testing.T) {
+	const domain = "slowtarget.example"
+	var calls atomic.Int32
+	fb := &fakeBrowser{render: func(browserclient.RenderRequest) (browserclient.RenderResult, error) {
+		calls.Add(1)
+		return browserclient.RenderResult{}, &browserclient.Error{Code: "navigation_failed"}
+	}}
+	f := newTestFetcher(fb, "")
+	rl, ok := f.limiter.(*RateLimiter)
+	if !ok {
+		t.Fatal("expected process-local RateLimiter")
+	}
+	for range defaultRPM {
+		if !rl.TryAcquire(domain) {
+			t.Fatalf("failed to drain token")
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	results := make(chan FetchResult, 2)
+	start := time.Now()
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results <- f.Fetch(ctx, "https://"+domain+"/contact", FetchOptions{})
+		}()
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for {
+		rl.mu.Lock()
+		b := rl.buckets[domain]
+		waiting := b != nil && b.tripCh != nil
+		rl.mu.Unlock()
+		if waiting {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for Fetch goroutines to block in Acquire")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	for range breakerThreshold {
+		f.limiter.ReportFailure(domain)
+	}
+
+	wg.Wait()
+	elapsed := time.Since(start)
+	close(results)
+
+	for res := range results {
+		if res.Error != "Circuit breaker tripped for "+domain {
+			t.Fatalf("Fetch returned %+v, want Circuit breaker tripped", res)
+		}
+	}
+	if elapsed >= time.Second {
+		t.Fatalf("concurrent Fetch took %v after breaker tripped", elapsed)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("expected 0 browser calls after breaker tripped, got %d", calls.Load())
 	}
 }
 

@@ -21,7 +21,9 @@ COPY pyproject.toml uv.lock .python-version ./
 RUN uv sync --frozen --no-dev --no-install-project
 COPY src ./src
 COPY scripts/entrypoint.sh /app/scripts/entrypoint.sh
-RUN uv sync --frozen --no-dev \
+RUN sed -i 's/\r$//' /app/scripts/entrypoint.sh \
+ && chmod +x /app/scripts/entrypoint.sh \
+ && uv sync --frozen --no-dev \
  && /app/.venv/bin/playwright install --with-deps --only-shell chromium \
  && /app/.venv/bin/patchright install --only-shell chromium \
  && rm -rf /var/lib/apt/lists/* /root/.cache \

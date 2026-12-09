@@ -10,8 +10,10 @@ import {
   ArrowUpRight,
   Link2,
   ShieldCheck,
-  RefreshCw
+  RefreshCw,
+  Sparkles
 } from "lucide-react"
+import { buttonVariants } from "@/components/ui/button"
 import {
   Button,
   Input,
@@ -433,15 +435,30 @@ export function RecordEditor({
                   <>
                     <div className="record-inspector-section-heading">
                       <h2>Accepted facts</h2>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={readOnly}
-                        onClick={startEditing}
-                      >
-                        <Pencil />
-                        Edit record
-                      </Button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {kind === "company" && record.lead_id != null && (
+                          <Link
+                            to={`/leads/${record.lead_id}?tab=research`}
+                            className={buttonVariants({
+                              variant: "outline",
+                              size: "sm"
+                            })}
+                          >
+                            <Sparkles aria-hidden="true" />
+                            Analyze Company
+                            <ArrowUpRight aria-hidden="true" />
+                          </Link>
+                        )}
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={readOnly}
+                          onClick={startEditing}
+                        >
+                          <Pencil />
+                          Edit record
+                        </Button>
+                      </div>
                     </div>
                     <dl className="record-facts">
                       {Object.entries(record.fields).map(([key, value]) => (

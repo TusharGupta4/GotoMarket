@@ -81,6 +81,32 @@ func Cancel(ctx context.Context, tx pgx.Tx, id string, now time.Time) (changed b
 	return guarded(err, "cancel")
 }
 
+// Pause moves a running or pending job to paused (preserves resume cursors in intent_details).
+func Pause(ctx context.Context, tx pgx.Tx, id string) (changed bool, err error) {
+	tag, err := tx.Exec(ctx, `
+		UPDATE collection_jobs
+		SET status = 'paused', error = 'Paused by user', completed_at = ''
+		WHERE id = $1::text AND workspace_id = current_setting('app.workspace_id', true)
+		  AND status IN ('running', 'pending')`, id)
+	if err != nil {
+		return false, fmt.Errorf("collectledger: pause: %w", err)
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// Resume moves a paused job back to pending so it can be re-enqueued.
+func Resume(ctx context.Context, tx pgx.Tx, id string) (changed bool, err error) {
+	tag, err := tx.Exec(ctx, `
+		UPDATE collection_jobs
+		SET status = 'pending', error = '', completed_at = '', attempts = 0
+		WHERE id = $1::text AND workspace_id = current_setting('app.workspace_id', true)
+		  AND status = 'paused'`, id)
+	if err != nil {
+		return false, fmt.Errorf("collectledger: resume: %w", err)
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
 // Retry resets a failed or cancelled job to pending (error and completed_at cleared,
 // attempts 0). changed is false when the guard fails or the job is not visible.
 func Retry(ctx context.Context, tx pgx.Tx, id string) (changed bool, err error) {
