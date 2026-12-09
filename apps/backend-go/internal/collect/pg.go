@@ -171,6 +171,71 @@ func (s PgStore) ExistingCompanies(ctx context.Context) (map[string]bool, error)
 	return out, err
 }
 
+// MergeExistingContacts merges newly discovered secondary emails, phones, and
+// contact provenance into an existing workspace lead matched by company name,
+// preserving verified primary contacts and remaining idempotent.
+func (s PgStore) MergeExistingContacts(ctx context.Context, l *Lead) error {
+	if l == nil || pyStrip(l.Company) == "" {
+		return nil
+	}
+	if l.Email == "" && l.Phone == "" && l.SecondaryEmails == "" && l.SecondaryPhones == "" {
+		return nil
+	}
+	return tenancy.InWorkspace(ctx, s.Pool, s.WS, func(tx pgx.Tx) error {
+		var (
+			id              int64
+			email, ec, ep   string
+			phone, pp       string
+			secEmails       string
+			secPhones       string
+			fieldProvenance string
+		)
+		err := tx.QueryRow(ctx, `
+			SELECT id, COALESCE(email,''), COALESCE(email_confidence,''), COALESCE(email_provider,''),
+			       COALESCE(phone,''), COALESCE(phone_provider,''),
+			       COALESCE(secondary_emails,''), COALESCE(secondary_phones,''), COALESCE(field_provenance,'')
+			FROM leads
+			WHERE lower(btrim(company)) = $1 AND person_entity_id IS NULL
+			ORDER BY id ASC
+			LIMIT 1`, pyStrip(pyLower(l.Company))).
+			Scan(&id, &email, &ec, &ep, &phone, &pp, &secEmails, &secPhones, &fieldProvenance)
+		if err != nil {
+			return nil
+		}
+		dst := &Lead{
+			ID:              id,
+			Company:         l.Company,
+			Email:           email,
+			EmailConfidence: ec,
+			EmailProvider:   ep,
+			Phone:           phone,
+			PhoneProvider:   pp,
+			SecondaryEmails: secEmails,
+			SecondaryPhones: secPhones,
+			FieldProvenance: fieldProvenance,
+		}
+		mergeLeadInto(dst, l)
+		if dst.Email == email && dst.EmailConfidence == ec && dst.EmailProvider == ep &&
+			dst.Phone == phone && dst.PhoneProvider == pp &&
+			dst.SecondaryEmails == secEmails && dst.SecondaryPhones == secPhones &&
+			dst.FieldProvenance == fieldProvenance {
+			return nil
+		}
+		_, err = tx.Exec(ctx, `
+			UPDATE leads
+			SET email = $1, email_confidence = $2, email_provider = $3,
+			    phone = $4, phone_provider = $5,
+			    secondary_emails = $6, secondary_phones = $7,
+			    field_provenance = $8, updated_at = $9
+			WHERE id = $10`,
+			dst.Email, dst.EmailConfidence, dst.EmailProvider,
+			dst.Phone, dst.PhoneProvider,
+			dst.SecondaryEmails, dst.SecondaryPhones,
+			dst.FieldProvenance, isoformat(time.Now().UTC()), id)
+		return err
+	})
+}
+
 // leadColumns are the Lead dataclass fields that are leads columns, in dataclass order (id and
 // workspace_id are handled separately).
 var leadColumns = []string{"company", "website", "email", "email_confidence", "email_provider", "phone", "phone_provider",

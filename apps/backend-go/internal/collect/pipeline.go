@@ -55,6 +55,12 @@ type Store interface {
 	Reliability(ctx context.Context, region string) (map[string]float64, error)
 }
 
+// CrossJobContactMerger is an optional Store extension that merges newly discovered
+// secondary contacts and provenance into an existing workspace lead on cross-job dedup.
+type CrossJobContactMerger interface {
+	MergeExistingContacts(ctx context.Context, l *Lead) error
+}
+
 // SourceRun is one source's tally of a job (keys in first-seen order, as the Python dict).
 type SourceRun struct {
 	Source string
@@ -519,17 +525,8 @@ func (j *job) run(ctx context.Context) error {
 	crossRemoved := 0
 	var dedupRemoved []string
 	if len(existing) > 0 {
-		var kept []*Lead
-		for _, l := range unique {
-			if existing[pyStrip(pyLower(l.Company))] {
-				dedupRemoved = append(dedupRemoved, l.Company)
-				j.strategyMetric(l.SourceStrategy).CrossJobDuplicates++
-			} else {
-				kept = append(kept, l)
-			}
-		}
-		crossRemoved = len(unique) - len(kept)
-		unique = kept
+		unique, dedupRemoved = j.dedupeAgainstExisting(ctx, unique, existing)
+		crossRemoved = len(dedupRemoved)
 	}
 	for _, l := range unique {
 		if l != nil {
@@ -1854,6 +1851,25 @@ func dedupeLeadsByDomainAndRole(leads []*Lead) []*Lead {
 		out = append(out, l)
 	}
 	return out
+}
+
+func (j *job) dedupeAgainstExisting(ctx context.Context, unique []*Lead, existing map[string]bool) ([]*Lead, []string) {
+	merger, hasMerger := j.store.(CrossJobContactMerger)
+	profileActiveCross := j.profile != nil && !j.profile.IsLegacyDefault
+	var kept []*Lead
+	var dedupRemoved []string
+	for _, l := range unique {
+		if existing[pyStrip(pyLower(l.Company))] {
+			dedupRemoved = append(dedupRemoved, l.Company)
+			j.strategyMetric(l.SourceStrategy).CrossJobDuplicates++
+			if profileActiveCross && hasMerger && (l.Email != "" || l.Phone != "" || l.SecondaryEmails != "" || l.SecondaryPhones != "") {
+				_ = merger.MergeExistingContacts(ctx, l)
+			}
+		} else {
+			kept = append(kept, l)
+		}
+	}
+	return kept, dedupRemoved
 }
 
 func mergeLeadInto(dst, src *Lead) {

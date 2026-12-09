@@ -313,3 +313,86 @@ func TestDecisionMakersAndCrossLinkedBudgetsAndTimeouts(t *testing.T) {
 		t.Fatalf("expected crosslinkedStage capped at budget=2, got %d calls", en.calls)
 	}
 }
+
+type mockCrossJobStore struct {
+	existing map[string]bool
+	records  map[string]*Lead
+}
+
+func (m *mockCrossJobStore) Upsert(_ context.Context, _ *Lead) error { return nil }
+func (m *mockCrossJobStore) ExistingCompanies(_ context.Context) (map[string]bool, error) {
+	return m.existing, nil
+}
+func (m *mockCrossJobStore) RecordSourceRun(_ context.Context, _ string, _ []SourceRun) error {
+	return nil
+}
+func (m *mockCrossJobStore) Reliability(_ context.Context, _ string) (map[string]float64, error) {
+	return nil, nil
+}
+func (m *mockCrossJobStore) MergeExistingContacts(_ context.Context, l *Lead) error {
+	dst := m.records[pyStrip(pyLower(l.Company))]
+	if dst == nil {
+		return nil
+	}
+	mergeLeadInto(dst, l)
+	return nil
+}
+
+func TestCrossJobDedupMergesContactsIntoExistingStore(t *testing.T) {
+	existingLead := NewLead(Lead{
+		Company:         "Bennett University",
+		Email:           "coe@bennett.edu.in",
+		EmailProvider:   "official_website",
+		Phone:           "0120-7199300",
+		PhoneProvider:   "official_website",
+		FieldProvenance: `{"email_verified_on_site":true,"phone_verified_on_site":true}`,
+	})
+	st := &mockCrossJobStore{
+		existing: map[string]bool{"bennett university": true},
+		records:  map[string]*Lead{"bennett university": existingLead},
+	}
+	prof := searchprofile.PresetEducationICloudEMS()
+	prof.IsLegacyDefault = false
+	j := &job{
+		profile:         prof,
+		store:           st,
+		ledger:          &fakeLedger{},
+		strategyDetails: map[string]dict{},
+	}
+	incoming := NewLead(Lead{
+		Company:       "Bennett University",
+		Email:         "admissions@bennett.edu.in",
+		EmailProvider: "directory_unverified",
+		Phone:         "+91-9811001122",
+		SourceURL:     "https://www.bennett.edu.in/contact",
+		SearchProfile: prof,
+	})
+	recordContactProvenance(incoming, "emails", leadweb.ContactEvidence{
+		Value:     "admissions@bennett.edu.in",
+		SourceURL: "https://www.bennett.edu.in/contact",
+		Method:    "text_regex",
+	})
+	out, removed := j.dedupeAgainstExisting(context.Background(), []*Lead{incoming}, st.existing)
+	if len(out) != 0 || len(removed) != 1 {
+		t.Fatalf("expected 1 cross-job duplicate removed, got out=%d removed=%d", len(out), len(removed))
+	}
+	// Run a second time to verify idempotency.
+	if _, _ = j.dedupeAgainstExisting(context.Background(), []*Lead{incoming}, st.existing); existingLead.SecondaryEmails != "admissions@bennett.edu.in" {
+		t.Fatalf("expected idempotent secondary email merge, got %q", existingLead.SecondaryEmails)
+	}
+	if existingLead.Email != "coe@bennett.edu.in" {
+		t.Fatalf("verified primary email overwritten: %q", existingLead.Email)
+	}
+	if existingLead.SecondaryEmails != "admissions@bennett.edu.in" {
+		t.Fatalf("expected idempotent secondary email merge, got %q", existingLead.SecondaryEmails)
+	}
+	if existingLead.SecondaryPhones != "+91-9811001122" {
+		t.Fatalf("expected idempotent secondary phone merge, got %q", existingLead.SecondaryPhones)
+	}
+	prov := parseFieldProvenance(existingLead.FieldProvenance)
+	cp, _ := prov["contact_provenance"].(map[string]any)
+	em, _ := cp["emails"].(map[string]any)
+	if em["admissions@bennett.edu.in"] == nil {
+		t.Fatalf("expected contact_provenance merged into existing lead, got %v", cp)
+	}
+}
