@@ -40,7 +40,7 @@ type CollectSettings struct {
 func LoadCollect(get func(string) string) (CollectSettings, error) {
 	get = AllNative(get) // retired flags read as on
 	s := CollectSettings{RegistrySourceCap: 20, DMBudget: 15, DMStageTimeout: 90 * time.Second,
-		CrossLinkedBudget: 5, CrossLinkedStageTimeout: 60 * time.Second,
+		CrossLinkedBudget: 0, CrossLinkedStageTimeout: 60 * time.Second,
 		EmailWaterfallBudget: 15, DeliverabilityBudget: 20,
 		ModernProfiles: true, SearchTimeout: 25 * time.Second}
 	if v, err := boolVar(get, "COLLECT_MODERN_PROFILES", true); err != nil {

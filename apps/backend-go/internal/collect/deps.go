@@ -92,7 +92,7 @@ type Knobs struct {
 // DefaultKnobs are the legacy defaults.
 func DefaultKnobs() Knobs {
 	return Knobs{RegistrySourceCap: 20, DMBudget: 15, DMStageTimeout: 90 * time.Second,
-		CrossLinkedBudget: 5, CrossLinkedStageTimeout: 60 * time.Second,
+		CrossLinkedBudget: 0, CrossLinkedStageTimeout: 60 * time.Second,
 		EmailWaterfallBudget: 15, DeliverabilityBudget: 20,
 		SearchTimeout: 25 * time.Second, StrategyTimeout: 180 * time.Second}
 }

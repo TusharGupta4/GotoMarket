@@ -1755,18 +1755,27 @@ func (j *job) verifySingleProfileWebsite(ctx context.Context, l *Lead) {
 		patch["target_type"] = tr.TargetRoleLabel()
 	}
 	if strings.TrimSpace(l.Phone) != "" {
-		pi := leadweb.ClassifyPhone(l.Phone, "IN")
-		patch["phone_classification"] = map[string]any{
+		stampPhoneClassification(l)
+	}
+	setLeadFieldProvenance(l, patch)
+	recordContactProvenance(l, "emails", sc.EmailProvenance...)
+	recordContactProvenance(l, "phones", sc.PhoneProvenance...)
+}
+
+func stampPhoneClassification(l *Lead) {
+	if l == nil || strings.TrimSpace(l.Phone) == "" {
+		return
+	}
+	pi := leadweb.ClassifyPhone(l.Phone, "IN")
+	setLeadFieldProvenance(l, map[string]any{
+		"phone_classification": map[string]any{
 			"raw":             pi.Raw,
 			"normalized":      pi.Normalized,
 			"national_number": pi.NationalNumber,
 			"country_code":    pi.CountryCode,
 			"kind":            string(pi.Kind),
-		}
-	}
-	setLeadFieldProvenance(l, patch)
-	recordContactProvenance(l, "emails", sc.EmailProvenance...)
-	recordContactProvenance(l, "phones", sc.PhoneProvenance...)
+		},
+	})
 }
 
 func recordContactProvenance(l *Lead, bucket string, evs ...leadweb.ContactEvidence) {
@@ -2210,17 +2219,17 @@ func (j *job) decisionMakersStage(ctx context.Context, scored []*Lead) error {
 			l.ScoreTier = leadscore.Tier(l.Score)
 		}
 	}
-	return j.completeStage(ctx, id, StageResult{
-		InputCount:  len(scored),
-		OutputCount: len(scored),
-		Details: pyDumps(dict{
+	dmRes := StageResult{InputCount: len(scored), OutputCount: len(scored)}
+	if profileActive {
+		dmRes.Details = pyDumps(dict{
 			{"attempted", len(cands)},
 			{"found", found},
 			{"budget", dmBudget},
 			{"timeout_s", int(j.r.Knobs.DMStageTimeout.Seconds())},
 			{"elapsed_ms", time.Since(dmStart).Milliseconds()},
-		}),
-	})
+		})
+	}
+	return j.completeStage(ctx, id, dmRes)
 }
 
 // ── email waterfall ─────────────────────────────────────────────────────────
@@ -2374,17 +2383,17 @@ func (j *job) crosslinkedStage(ctx context.Context, scored []*Lead) error {
 		_ = j.sleep(clCtx, 500*time.Millisecond)
 	}
 	j.progress("crosslinked", fmt.Sprintf("🔗 Found LinkedIn people for %d/%d leads", found, len(cands)))
-	return j.completeStage(ctx, id, StageResult{
-		InputCount:  len(scored),
-		OutputCount: len(scored),
-		Details: pyDumps(dict{
+	clRes := StageResult{InputCount: len(scored), OutputCount: len(scored)}
+	if profileActive {
+		clRes.Details = pyDumps(dict{
 			{"attempted", attempted},
 			{"found", found},
 			{"budget", limit},
 			{"timeout_s", int(j.r.Knobs.CrossLinkedStageTimeout.Seconds())},
 			{"elapsed_ms", time.Since(clStart).Milliseconds()},
-		}),
-	})
+		})
+	}
+	return j.completeStage(ctx, id, clRes)
 }
 
 func applyProfileCrossLinked(l *Lead, fields map[string]any) bool {
