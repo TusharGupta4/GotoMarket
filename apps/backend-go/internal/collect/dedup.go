@@ -96,7 +96,7 @@ func Dedupe(leads []*Lead, threshold int) []*Lead {
 			for _, k := range ids {
 				seenIDs[role+":"+k] = l
 			}
-		} else {
+		} else if identityOn {
 			mergeLeadInto(matched, l)
 		}
 	}
