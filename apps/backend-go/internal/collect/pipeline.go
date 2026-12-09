@@ -1754,21 +1754,25 @@ func (j *job) verifySingleProfileWebsite(ctx context.Context, l *Lead) {
 		patch["profile_id"] = tr.ProfileID
 		patch["target_type"] = tr.TargetRoleLabel()
 	}
+	if strings.TrimSpace(l.Phone) != "" {
+		pi := leadweb.ClassifyPhone(l.Phone, "IN")
+		patch["phone_classification"] = map[string]any{
+			"raw":             pi.Raw,
+			"normalized":      pi.Normalized,
+			"national_number": pi.NationalNumber,
+			"country_code":    pi.CountryCode,
+			"kind":            string(pi.Kind),
+		}
+	}
 	setLeadFieldProvenance(l, patch)
 }
 
 func samePhoneDigits(a, b string) bool {
-	da, db := digitsOnly(a), digitsOnly(b)
-	if len(da) < 8 || len(db) < 8 {
+	ka, kb := leadweb.PhoneComparisonKey(a, "IN"), leadweb.PhoneComparisonKey(b, "IN")
+	if ka == "" || kb == "" {
 		return false
 	}
-	if len(da) > 10 {
-		da = da[len(da)-10:]
-	}
-	if len(db) > 10 {
-		db = db[len(db)-10:]
-	}
-	return da == db
+	return ka == kb
 }
 
 func digitsOnly(s string) string {
@@ -1851,10 +1855,7 @@ func dedupRepeatedContacts(leads []*Lead) {
 			emailOwners[e][ok] = true
 		}
 		if l.Phone != "" {
-			p := digitsOnly(l.Phone)
-			if len(p) > 10 {
-				p = p[len(p)-10:]
-			}
+			p := leadweb.PhoneComparisonKey(l.Phone, "IN")
 			if p != "" {
 				if phoneOwners[p] == nil {
 					phoneOwners[p] = map[string]bool{}
@@ -1883,11 +1884,8 @@ func dedupRepeatedContacts(leads []*Lead) {
 			}
 		}
 		if l.Phone != "" {
-			p := digitsOnly(l.Phone)
-			if len(p) > 10 {
-				p = p[len(p)-10:]
-			}
-			if len(phoneOwners[p]) >= 2 && l.PhoneProvider != "official_website" {
+			p := leadweb.PhoneComparisonKey(l.Phone, "IN")
+			if p != "" && len(phoneOwners[p]) >= 2 && l.PhoneProvider != "official_website" {
 				l.Phone, l.PhoneProvider = "", ""
 				setLeadFieldProvenance(l, map[string]any{"phone_verified_on_site": false})
 			}

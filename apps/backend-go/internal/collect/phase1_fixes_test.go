@@ -133,3 +133,12 @@ func TestRegistrySourceAllowedForTrack(t *testing.T) {
 		t.Fatal("generic B2B SaaS mode should keep saas_directory")
 	}
 }
+
+func TestSamePhoneDigitsRespectsSTDVsMobile(t *testing.T) {
+	if !samePhoneDigits("080-22932004", "+91-80-22932004") {
+		t.Fatal("expected 080 STD landline and +91-80 landline to match")
+	}
+	if samePhoneDigits("080-22932004", "8022932004") {
+		t.Fatal("080 STD landline must not collide with bare 10-digit mobile")
+	}
+}
