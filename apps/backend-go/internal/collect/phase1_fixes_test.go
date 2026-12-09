@@ -1,0 +1,97 @@
+package collect
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/debpalash/OpenGTM/apps/backend-go/internal/leadweb"
+	"github.com/debpalash/OpenGTM/apps/backend-go/internal/searchprofile"
+)
+
+func TestRenderQueryTemplateAndExpandNoRawPlaceholders(t *testing.T) {
+	cust := &searchprofile.SearchProfile{
+		Objective:        searchprofile.ObjectiveCustomers,
+		DiscoveryMode:    "autonomous",
+		ConciseQuery:     "logistics software",
+		TargetTypes:      []string{"3PL operators"},
+		TargetIndustries: []string{"Supply Chain"},
+		Geography:        searchprofile.GeographyConfig{Cities: []string{"Mumbai"}, Countries: []string{"India"}},
+		SourcePreferences: searchprofile.SourcePreferences{
+			QueryTemplates: []string{"{segment} {industry} {city}", "{segment} in {city}"},
+		},
+	}
+	qs := ExpandQueryForProfile("logistics software", cust)
+	if len(qs) < 2 {
+		t.Fatalf("expected expanded queries, got %v", qs)
+	}
+	for _, q := range qs {
+		if strings.Contains(q, "{") || strings.Contains(q, "}") {
+			t.Fatalf("unreplaced template placeholder in %q", q)
+		}
+	}
+	if !strings.Contains(strings.Join(qs, " | "), "3PL operators Supply Chain Mumbai") {
+		t.Fatalf("expected substituted segment/industry/city in %v", qs)
+	}
+
+	inv := &searchprofile.SearchProfile{
+		Objective:        searchprofile.ObjectiveInvestors,
+		DiscoveryMode:    "autonomous",
+		TargetTypes:      []string{searchprofile.TargetRoleInvestor},
+		TargetIndustries: []string{"Fintech"},
+		InvestmentStage:  []string{"Series A"},
+		Geography:        searchprofile.GeographyConfig{Cities: []string{"Bangalore"}},
+		SourcePreferences: searchprofile.SourcePreferences{
+			QueryTemplates: []string{"venture capital {sector} {stage} {city}"},
+		},
+	}
+	invQs := ExpandQueryForProfile("fintech investors", inv)
+	joined := strings.Join(invQs, " | ")
+	if strings.Contains(joined, "{") || !strings.Contains(joined, "venture capital Fintech Series A Bangalore") {
+		t.Fatalf("investor template substitution failed: %v", invQs)
+	}
+}
+
+type dirStubWeb struct {
+	hits    []leadweb.Hit
+	pages   map[string]string
+	fetched []string
+}
+
+func (d *dirStubWeb) Search(_ context.Context, _ string, _ int) []leadweb.Hit {
+	return d.hits
+}
+func (d *dirStubWeb) Fetch(_ context.Context, rawURL string, _ int, _ time.Duration) (string, bool) {
+	d.fetched = append(d.fetched, rawURL)
+	p, ok := d.pages[rawURL]
+	return p, ok
+}
+
+func TestSearchDirectoriesForTrackReachesDirectoryHostsInNonLegacyMode(t *testing.T) {
+	track := &searchprofile.SearchProfile{
+		Objective:        searchprofile.ObjectiveCustomers,
+		ConciseQuery:     "logistics SaaS",
+		TargetTypes:      []string{"fleet operators"},
+		TargetIndustries: []string{"Logistics"},
+		Geography:        searchprofile.GeographyConfig{Cities: []string{"Pune"}},
+		SourcePreferences: searchprofile.SourcePreferences{
+			QueryTemplates: []string{"{segment} {city}"},
+		},
+	}
+	dirURL := "https://clutch.co/logistics/pune"
+	html := `<html><body><div class="provider-row"><h3 class="company_info"><a>Acme Logistics</a></h3><a class="website-link__item" href="https://acmelogistics.in">Visit</a></div></body></html>`
+	w := &dirStubWeb{
+		hits:  []leadweb.Hit{{Title: "Top Logistics Companies", Href: dirURL}},
+		pages: map[string]string{dirURL: html},
+	}
+	j := &job{
+		query:   "logistics SaaS",
+		profile: track,
+		r:       &Runner{Web: w},
+	}
+	leads := j.searchDirectoriesForTrack(context.Background(), track)
+	if len(w.fetched) == 0 || w.fetched[0] != dirURL {
+		t.Fatalf("expected directoryHosts URL %q to be fetched in non-legacy mode, fetched=%v (leads=%d)", dirURL, w.fetched, len(leads))
+	}
+}

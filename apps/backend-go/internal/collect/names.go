@@ -210,7 +210,7 @@ func ExpandQueryForProfile(query string, p *searchprofile.SearchProfile) []strin
 				}
 				addQ(cq)
 				for _, tmpl := range p.SourcePreferences.QueryTemplates {
-					addQ(tmpl)
+					addQ(renderQueryTemplate(tmpl, p, "", cq, ind))
 					if len(out) >= 4 {
 						break
 					}
@@ -267,7 +267,7 @@ func ExpandQueryForProfile(query string, p *searchprofile.SearchProfile) []strin
 			}
 			addQ(cq)
 			for _, tmpl := range p.SourcePreferences.QueryTemplates {
-				addQ(tmpl)
+				addQ(renderQueryTemplate(tmpl, p, "", cq, ""))
 				if len(out) >= 4 {
 					break
 				}
@@ -489,6 +489,59 @@ func IsNonEducationalCommercialEntity(company, website string) bool {
 func IsEducationalInstitution(company, website, description string) bool {
 	ok, _ := EduEntityVerdict(company, website, description)
 	return ok
+}
+
+// renderQueryTemplate expands {segment}, {sector}, {stage}, {city}, {q}, and {industry}
+// placeholders from SearchProfile without leaving raw template tokens in search queries.
+func renderQueryTemplate(tmpl string, p *searchprofile.SearchProfile, locOverride, qOverride, industryOverride string) string {
+	seg, sector, stage, city, qVal, ind := "", "", "", locOverride, qOverride, industryOverride
+	if p != nil {
+		if qVal == "" {
+			qVal = pyStrip(p.ConciseQuery)
+		}
+		if len(p.TargetTypes) > 0 {
+			seg = pyStrip(p.TargetTypes[0])
+		}
+		if len(p.TargetIndustries) > 0 {
+			sector = pyStrip(p.TargetIndustries[0])
+		}
+		if len(p.InvestmentStage) > 0 {
+			stage = pyStrip(p.InvestmentStage[0])
+		}
+		if city == "" {
+			switch {
+			case len(p.Geography.Cities) > 0:
+				city = pyStrip(p.Geography.Cities[0])
+			case len(p.Geography.States) > 0:
+				city = pyStrip(p.Geography.States[0])
+			case len(p.Geography.Countries) > 0:
+				city = pyStrip(p.Geography.Countries[0])
+			case p.Geography.Region != "":
+				city = pyStrip(p.Geography.Region)
+			}
+		}
+	}
+	if ind == "" {
+		ind = sector
+	}
+	if sector == "" {
+		sector = ind
+	}
+	if seg == "" {
+		seg = qVal
+	}
+	if stage == "" && p != nil && p.TargetRoleLabel() == searchprofile.TargetRoleInvestor {
+		stage = "seed"
+	}
+	repl := strings.NewReplacer(
+		"{segment}", seg,
+		"{sector}", sector,
+		"{stage}", stage,
+		"{city}", city,
+		"{q}", qVal,
+		"{industry}", ind,
+	)
+	return pyStrip(repl.Replace(tmpl))
 }
 
 // SegmentWebQueriesForProfile builds generic, segment-aware web discovery queries from

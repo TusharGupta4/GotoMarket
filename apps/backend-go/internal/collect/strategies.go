@@ -817,12 +817,11 @@ func (j *job) searchDirectoriesForTrack(ctx context.Context, track *searchprofil
 			}
 		}
 		for li, loc := range locTargets {
-			repl := strings.NewReplacer("{city}", loc, "{q}", coreSrc, "{industry}", core)
 			for ti, tmpl := range track.SourcePreferences.QueryTemplates {
 				if li > 0 && ti >= 2 {
 					break
 				}
-				if q := pyStrip(repl.Replace(tmpl)); q != "" {
+				if q := renderQueryTemplate(tmpl, track, loc, coreSrc, core); q != "" {
 					queries = append(queries, q)
 				}
 			}
@@ -876,11 +875,14 @@ func (j *job) searchDirectoriesForTrack(ctx context.Context, track *searchprofil
 				continue
 			}
 			domain := hostOf(r.Href)
-			if !legacy && (leadweb.MatchesDomainList(domain, track.ExclusionRules.ExcludedDomains) || leadweb.IsPlatformOrDirectoryDomain(domain)) {
+			if !legacy && leadweb.MatchesDomainList(domain, track.ExclusionRules.ExcludedDomains) {
 				continue
 			}
 			if anyIn(domain, directoryHosts) {
 				leads = append(leads, j.companiesFromDirectoryForTrack(ctx, r.Href, domain, city, track)...)
+				continue
+			}
+			if !legacy && leadweb.IsPlatformOrDirectoryDomain(domain) {
 				continue
 			}
 			if !legacy {
