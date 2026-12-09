@@ -95,3 +95,41 @@ func TestSearchDirectoriesForTrackReachesDirectoryHostsInNonLegacyMode(t *testin
 		t.Fatalf("expected directoryHosts URL %q to be fetched in non-legacy mode, fetched=%v (leads=%d)", dirURL, w.fetched, len(leads))
 	}
 }
+
+func TestRegistrySourceAllowedForTrack(t *testing.T) {
+	edu := &searchprofile.SearchProfile{
+		Objective:        searchprofile.ObjectiveCustomers,
+		TargetEntityKind: searchprofile.EntityEducationalInstitution,
+	}
+	if registrySourceAllowedForTrack(Source{Name: "crunchbase", Category: "startup"}, edu) {
+		t.Fatal("edu mode must exclude startup registry crunchbase")
+	}
+	if registrySourceAllowedForTrack(Source{Name: "yellowpages_in", Category: "directory"}, edu) {
+		t.Fatal("edu mode must exclude yellowpages_in")
+	}
+	if !registrySourceAllowedForTrack(Source{Name: "mca", Category: "government"}, edu) {
+		t.Fatal("edu mode should keep government registries")
+	}
+
+	inv := &searchprofile.SearchProfile{
+		Objective:        searchprofile.ObjectiveInvestors,
+		TargetTypes:      []string{searchprofile.TargetRoleInvestor},
+		TargetEntityKind: searchprofile.EntityInvestor,
+	}
+	if !registrySourceAllowedForTrack(Source{Name: "crunchbase", Category: "startup"}, inv) {
+		t.Fatal("investor mode should allow crunchbase")
+	}
+	if registrySourceAllowedForTrack(Source{Name: "justdial", Category: "directory"}, inv) {
+		t.Fatal("investor mode must exclude local SME directory justdial")
+	}
+	if registrySourceAllowedForTrack(Source{Name: "upwork", Category: "freelance"}, inv) {
+		t.Fatal("investor mode must exclude freelance category")
+	}
+
+	saas := &searchprofile.SearchProfile{
+		Objective: searchprofile.ObjectiveCustomers,
+	}
+	if !registrySourceAllowedForTrack(Source{Name: "g2", Category: "saas_directory"}, saas) {
+		t.Fatal("generic B2B SaaS mode should keep saas_directory")
+	}
+}

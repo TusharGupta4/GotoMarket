@@ -1573,7 +1573,7 @@ func (j *job) searchRegistrySourcesForTrack(ctx context.Context, track *searchpr
 	for _, s := range sources {
 		if !registryOverlap[s.Name] && j.r.Sources.Enabled(ctx, s.Name) {
 			if !legacy {
-				if !track.AllowsSource(s.Name, s.Category) {
+				if !registrySourceAllowedForTrack(s, track) {
 					continue
 				}
 				if leadweb.MatchesDomainList(s.Site(), track.ExclusionRules.ExcludedDomains) {
@@ -1813,4 +1813,45 @@ func (j *job) searchSourceForTrack(ctx context.Context, s Source, city string, t
 	}
 	_ = j.sleep(ctx, 500*time.Millisecond)
 	return out
+}
+
+// registrySourceAllowedForTrack gates registry sources by SearchProfile preferences,
+// EffectiveEntityMode, and target role so educational/investor runs do not spend budget
+// on mismatched startup, freelance, ecommerce, or local-SME directories.
+func registrySourceAllowedForTrack(s Source, track *searchprofile.SearchProfile) bool {
+	if track == nil {
+		return true
+	}
+	if !track.AllowsSource(s.Name, s.Category) {
+		return false
+	}
+	// Explicit caller whitelist overrides mode-level category pruning.
+	if len(track.SourcePreferences.IncludedSources) > 0 {
+		return true
+	}
+	cat := strings.ToLower(strings.TrimSpace(s.Category))
+	name := strings.ToLower(strings.TrimSpace(s.Name))
+	if searchprofile.EffectiveTargetRole(track) == searchprofile.TargetRoleInvestor ||
+		track.EffectiveEntityMode() == searchprofile.EntityInvestor {
+		switch cat {
+		case "b2b_marketplace", "ecommerce", "freelance", "jobs", "review", "developer", "saas_directory":
+			return false
+		}
+		switch name {
+		case "justdial", "sulekha", "indiamart", "tradeindia", "exportersindia", "yellowpages_in", "urbanpro", "bark", "thumbtack":
+			return false
+		}
+		return true
+	}
+	if track.EffectiveEntityMode() == searchprofile.EntityEducationalInstitution {
+		switch cat {
+		case "b2b_marketplace", "saas_directory", "review", "ecommerce", "freelance", "developer", "startup":
+			return false
+		}
+		switch name {
+		case "yellowpages_in", "urbanpro", "bark", "thumbtack":
+			return false
+		}
+	}
+	return true
 }
