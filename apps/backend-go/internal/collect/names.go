@@ -379,7 +379,7 @@ func CleanName(name string) string {
 	for _, n := range noiseWords {
 		name = strings.ReplaceAll(name, n, "")
 	}
-	return truncRunes(leadweb.CleanTitleSegment(pyStrip(name)), 80)
+	return truncRunes(leadweb.CollapseRepeatedPipeName(pyStrip(name)), 80)
 }
 
 var (

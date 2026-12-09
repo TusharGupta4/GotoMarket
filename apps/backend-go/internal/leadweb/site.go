@@ -688,7 +688,10 @@ func ContactEmailOwnedBySite(email, siteDom string) bool {
 	return SameOrganizationDomain(e[at+1:], siteDom)
 }
 
-func collapseRepeatedPipeName(s string) string {
+// CollapseRepeatedPipeName collapses identical pipe-separated segments
+// (e.g. "Pillai University | Pillai University" -> "Pillai University") while
+// preserving distinct segments.
+func CollapseRepeatedPipeName(s string) string {
 	if !strings.Contains(s, "|") {
 		return s
 	}
@@ -700,10 +703,7 @@ func collapseRepeatedPipeName(s string) string {
 		}
 	}
 	if len(nonEmpty) <= 1 {
-		if len(nonEmpty) == 1 {
-			return nonEmpty[0]
-		}
-		return ""
+		return s
 	}
 	first := nonEmpty[0]
 	for _, p := range nonEmpty[1:] {
@@ -720,6 +720,6 @@ func CleanTitleSegment(raw string) string {
 	s := html.UnescapeString(raw)
 	s = cleanWhitespace(s)
 	s = strings.TrimRight(s, " ,;:|/-–—")
-	s = collapseRepeatedPipeName(s)
+	s = CollapseRepeatedPipeName(s)
 	return cleanWhitespace(s)
 }
