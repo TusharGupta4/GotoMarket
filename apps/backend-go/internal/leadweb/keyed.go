@@ -264,6 +264,9 @@ func (e *KeyedEngines) run(ctx context.Context, name, query string, n, offset in
 		data, errKind := e.getJSONStatus(ctx, endpoint+"?"+encodeParams(ps), hdr)
 		if errKind != "" {
 			tel.RecordErrorKind(name, errKind)
+			if e.backoff != nil && isKeyedBackoffError(errKind) {
+				e.backoff.Record(name, true)
+			}
 			return nil
 		}
 		if data != nil {
@@ -311,4 +314,12 @@ func (e *KeyedEngines) getJSONStatus(ctx context.Context, u string, hdr map[stri
 		return nil, "decode_error"
 	}
 	return data, ""
+}
+
+func isKeyedBackoffError(errKind string) bool {
+	switch errKind {
+	case "http_401", "http_403", "http_429", "timeout":
+		return true
+	}
+	return strings.HasPrefix(errKind, "http_5")
 }
