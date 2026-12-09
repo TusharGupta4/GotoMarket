@@ -233,3 +233,75 @@ func TestMumbaiHomePageAndDirtyTitleCleanup(t *testing.T) {
 		t.Fatalf("expected Hyderabad kept in India-wide job, got %s", v.reason)
 	}
 }
+
+func TestPhase0Named9InstitutionsRegression(t *testing.T) {
+	prof := searchprofile.PresetEducationICloudEMS()
+	prof.IsLegacyDefault = false
+	cases := []struct {
+		name    string
+		company string
+		website string
+		city    string
+		html    string
+	}{
+		{"1_University_of_Mumbai", "University of Mumbai", "https://mu.ac.in/university-of-mumbai-law-academyumla", "Mumbai", `<html><head><title>Home Page : University of Mumbai</title></head><body><h1>Welcome</h1><p>University of Mumbai examinations and academics in Mumbai.</p></body></html>`},
+		{"2_NMIMS", "NMIMS Deemed-to-be-University", "https://www.nmims.edu", "Mumbai", `<html><head><title>NMIMS | Official Website</title></head><body><h1>NMIMS</h1><p>Deemed university schools of business and technology.</p></body></html>`},
+		{"3_HSNC_HSCU", "HSCU University, Mumbai", "https://hsncu.edu.in", "Mumbai", `<html><head><title>HSNC University Mumbai</title></head><body><h1>HSNC University</h1><p>Mumbai campus admissions.</p></body></html>`},
+		{"4_Ambedkar_Delhi", "Dr. B.R. Ambedkar University Delhi", "https://aud.delhi.gov.in", "Delhi", `<html><head><title>Dr. B.R. Ambedkar University Delhi</title></head><body><h1>AUD Delhi</h1><p>State university established by Government of NCT of Delhi.</p></body></html>`},
+		{"5_Narula", "Narula Institute of Technology", "https://www.nit.ac.in", "Kolkata", `<html><head><title>Narula Institute of Technology</title></head><body><h1>NIT Kolkata</h1><p>Engineering college academics and admissions in Kolkata.</p></body></html>`},
+		{"6_MPC_Auto", "MPC Auto. College", "https://www.mpccollege.ac.in", "Baripada", ``},
+		{"7_Surana", "Surana College Autonomous", "https://www.suranacollege.edu.in", "Bangalore", ``},
+		{"8_HBSU", "Dr. Homi Bhabha State University : HBSU", "https://hbsu.ac.in", "Mumbai", `<html><head><title>Dr Homi Bhabha State University</title></head><body><h1>HBSU Mumbai</h1><p>State university campus faculty.</p></body></html>`},
+		{"9_SRM", "SRM University Kancheepuram", "https://www.srmist.edu.in", "Chennai", `<html><head><title>SRM Institute of Science and Technology</title></head><body><h1>SRMIST</h1><p>University academics and admissions.</p></body></html>`},
+	}
+
+	for _, tc := range cases {
+		l := NewLead(Lead{Company: tc.company, Website: tc.website, City: tc.city, Source: "web_search"})
+		site := NormalizeURL(tc.website)
+		if root, sub, changed := leadweb.CanonicalInstitutionalRootURL(site); changed {
+			setLeadFieldProvenance(l, map[string]any{"institutional_subpage_url": sub, "institutional_root_url": root})
+			site = NormalizeURL(root)
+		}
+		id := leadweb.ExtractPageIdentity(tc.html)
+		okVerify, canonical, verifyReason, _ := searchprofile.VerifyWebsite(l.Company, site, id, prof)
+		outcome := "stored"
+		reason := "verified"
+		if !okVerify {
+			if shouldNeedsReviewWebsite(l, site, id, verifyReason, prof) {
+				stampNeedsReview(l, site, canonical, verifyReason, id)
+				outcome = "needs_review"
+				reason = verifyReason
+			} else {
+				l.Website = ""
+				outcome = "rejected"
+				reason = verifyReason
+			}
+		} else {
+			applyCanonicalCompanyName(l, canonical, "website_verify")
+			if ListingCanonicalConflict(l.Company, canonical, site) {
+				if shouldNeedsReviewWebsite(l, site, id, "identity_preserved_foreign_org_page", prof) {
+					stampNeedsReview(l, site, canonical, "identity_preserved_foreign_org_page", id)
+					outcome = "needs_review"
+					reason = "identity_preserved_foreign_org_page"
+				} else {
+					l.Website = ""
+					outcome = "rejected"
+					reason = "identity_preserved_foreign_org_page"
+				}
+			} else {
+				l.Website = site
+				setLeadFieldProvenance(l, map[string]any{"website_verified": true})
+			}
+		}
+		oc := searchprofile.ClassifyOrganization(l.Company, l.Website, "", l.Website, prof)
+		setLeadFieldProvenance(l, map[string]any{"org_class": oc.Class})
+		qa := leadscore.EvaluateQualificationState(l, prof, 50)
+		valOK, valReason := searchprofile.ValidateEntity(l.Company, l.Website, "", prof)
+		if outcome == "stored" && (searchprofile.ClassBlocksQualification(oc.Class, "customer") || qa.State == leadscore.StateRejected || !valOK) {
+			outcome = "rejected"
+			reason = firstNonEmptyStr(valReason, string(qa.State), oc.Rationale)
+		}
+		t.Logf("%s | site=%q | okVerify=%v | valOK=%v | org_class=%s | qual=%s | outcome=%s | reason=%s",
+			tc.name, site, okVerify, valOK, oc.Class, qa.State, outcome, reason)
+	}
+}
