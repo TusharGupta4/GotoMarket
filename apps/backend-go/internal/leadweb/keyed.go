@@ -321,5 +321,5 @@ func isKeyedBackoffError(errKind string) bool {
 	case "http_401", "http_403", "http_429", "timeout":
 		return true
 	}
-	return strings.HasPrefix(errKind, "http_5")
+	return false
 }
