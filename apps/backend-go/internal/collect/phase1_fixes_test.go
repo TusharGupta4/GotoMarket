@@ -396,3 +396,29 @@ func TestCrossJobDedupMergesContactsIntoExistingStore(t *testing.T) {
 		t.Fatalf("expected contact_provenance merged into existing lead, got %v", cp)
 	}
 }
+
+func TestMergeProvenancePreservingExistingAndMissingSourceGuard(t *testing.T) {
+	existing := `{"discovery_score":55,"phase4_fit":{"status":"verified"},"contact_provenance":{"emails":{"coe@univ.ac.in":{"source_url":"https://univ.ac.in/coe","method":"edu_institutional_page"}}}}`
+	incoming := `{"discovery_score":10,"contact_provenance":{"emails":{"info@univ.ac.in":{"source_url":"https://univ.ac.in/contact","method":"text_regex"}},"phones":{"022-25580854":{"source_url":"https://univ.ac.in","method":"maps_listing"}}}}`
+	merged := mergeProvenancePreservingExisting(existing, incoming)
+	prov := parseFieldProvenance(merged)
+	if score, _ := prov["discovery_score"].(float64); score != 55 {
+		t.Fatalf("existing discovery_score overwritten: %v", prov["discovery_score"])
+	}
+	if prov["phase4_fit"] == nil {
+		t.Fatal("existing phase4_fit lost during merge")
+	}
+	cp, _ := prov["contact_provenance"].(map[string]any)
+	em, _ := cp["emails"].(map[string]any)
+	ph, _ := cp["phones"].(map[string]any)
+	if em["coe@univ.ac.in"] == nil || em["info@univ.ac.in"] == nil || ph["022-25580854"] == nil {
+		t.Fatalf("expected merged contact_provenance entries, got %v", cp)
+	}
+
+	// Never invent provenance when source_url and method are empty.
+	noSrc := NewLead(Lead{Company: "No Source Univ", Phone: "022-12345678"})
+	recordContactProvenance(noSrc, "phones", leadweb.ContactEvidence{Value: "022-12345678"})
+	if noSrc.FieldProvenance != "" {
+		t.Fatalf("expected empty provenance when source_url and method unavailable, got %q", noSrc.FieldProvenance)
+	}
+}

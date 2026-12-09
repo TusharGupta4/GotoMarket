@@ -377,6 +377,13 @@ func (j *job) searchMapsForTrack(ctx context.Context, track *searchprofile.Searc
 				}
 				if l.Phone != "" && l.PhoneProvider == "" {
 					l.PhoneProvider = "directory_unverified"
+					if srcURL := firstNonEmptyStr(l.SourceURL, l.Website); srcURL != "" {
+						recordContactProvenance(l, "phones", leadweb.ContactEvidence{
+							Value:     l.Phone,
+							SourceURL: srcURL,
+							Method:    "maps_listing",
+						})
+					}
 				}
 			}
 			seenCompany[ck] = true
@@ -1799,6 +1806,13 @@ func (j *job) searchSourceForTrack(ctx context.Context, s Source, city string, t
 						l.EmailConfidence = "unverified"
 						l.EmailProvider = "directory_unverified"
 					}
+					if !legacy && r.Href != "" {
+						recordContactProvenance(l, "emails", leadweb.ContactEvidence{
+							Value:     l.Email,
+							SourceURL: r.Href,
+							Method:    "directory_snippet",
+						})
+					}
 					break
 				}
 			}
@@ -1807,6 +1821,13 @@ func (j *job) searchSourceForTrack(ctx context.Context, s Source, city string, t
 			if p := leadweb.PhonesFromHTML(r.Body); len(p) > 0 {
 				l.Phone = p[0]
 				l.PhoneProvider = "directory_unverified"
+				if !legacy && r.Href != "" {
+					recordContactProvenance(l, "phones", leadweb.ContactEvidence{
+						Value:     l.Phone,
+						SourceURL: r.Href,
+						Method:    "directory_snippet",
+					})
+				}
 			}
 		}
 		out = append(out, l)

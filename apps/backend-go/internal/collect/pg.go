@@ -2,6 +2,7 @@ package collect
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -265,7 +266,7 @@ var upsertSQL = func() string {
 		}
 	}
 	return "INSERT INTO leads (workspace_id, " + strings.Join(leadColumns, ", ") + ") VALUES (" + strings.Join(ph, ", ") +
-		") ON CONFLICT (workspace_id, company, city) WHERE person_entity_id IS NULL DO UPDATE SET " + strings.Join(sets, ", ") + " RETURNING id"
+		") ON CONFLICT (workspace_id, company, city) WHERE person_entity_id IS NULL DO UPDATE SET " + strings.Join(sets, ", ") + " RETURNING id, (xmax <> 0)"
 }()
 
 // Upsert is upsert_lead: insert, or update the (workspace, company, city) row in one statement
@@ -293,12 +294,94 @@ func (s PgStore) Upsert(ctx context.Context, l *Lead) error {
 			query = strings.Replace(query, "ON CONFLICT (workspace_id, company, city) WHERE person_entity_id IS NULL", "ON CONFLICT (workspace_id, company, city,person_entity_id) WHERE person_entity_id IS NOT NULL", 1)
 		}
 		var id int32
-		if err := tx.QueryRow(ctx, query, args...).Scan(&id); err != nil {
+		var updated bool
+		if err := tx.QueryRow(ctx, query, args...).Scan(&id, &updated); err != nil {
 			return fmt.Errorf("collect: upsert lead: %w", err)
+		}
+		if updated && (l.FieldProvenance != "" || l.SecondaryEmails != "" || l.SecondaryPhones != "") {
+			var curSecEmails, curSecPhones, curProv string
+			if err := tx.QueryRow(ctx, `SELECT COALESCE(secondary_emails,''), COALESCE(secondary_phones,''), COALESCE(field_provenance,'') FROM leads WHERE id = $1`, id).
+				Scan(&curSecEmails, &curSecPhones, &curProv); err == nil {
+				mergedEmails := curSecEmails
+				for _, se := range splitCSVTrim(l.SecondaryEmails) {
+					mergedEmails = appendUniqueCSV(mergedEmails, se, "")
+				}
+				mergedPhones := curSecPhones
+				for _, sp := range splitCSVTrim(l.SecondaryPhones) {
+					mergedPhones = appendUniquePhoneCSV(mergedPhones, sp, "")
+				}
+				mergedProv := mergeProvenancePreservingExisting(curProv, l.FieldProvenance)
+				if mergedEmails != curSecEmails || mergedPhones != curSecPhones || mergedProv != curProv {
+					if _, err := tx.Exec(ctx, `UPDATE leads SET secondary_emails = $1, secondary_phones = $2, field_provenance = $3 WHERE id = $4`,
+						mergedEmails, mergedPhones, mergedProv, id); err != nil {
+						return fmt.Errorf("collect: merge upsert provenance: %w", err)
+					}
+				}
+			}
 		}
 		l.ID = int64(id)
 		return nil
 	})
+}
+
+// mergeProvenancePreservingExisting merges incoming contact_provenance and any missing
+// top-level provenance keys into existingJSON without overwriting existing keys.
+func mergeProvenancePreservingExisting(existingJSON, incomingJSON string) string {
+	if strings.TrimSpace(incomingJSON) == "" {
+		return existingJSON
+	}
+	if strings.TrimSpace(existingJSON) == "" {
+		return incomingJSON
+	}
+	cur := parseFieldProvenance(existingJSON)
+	inc := parseFieldProvenance(incomingJSON)
+	if cur == nil || inc == nil {
+		return existingJSON
+	}
+	changed := false
+	for k, v := range inc {
+		if k == "contact_provenance" {
+			continue
+		}
+		if cur[k] == nil && v != nil {
+			cur[k] = v
+			changed = true
+		}
+	}
+	if cpInc, ok := inc["contact_provenance"].(map[string]any); ok {
+		cpCur, _ := cur["contact_provenance"].(map[string]any)
+		if cpCur == nil {
+			cpCur = map[string]any{}
+		}
+		for _, bucket := range []string{"emails", "phones"} {
+			bmInc, ok := cpInc[bucket].(map[string]any)
+			if !ok {
+				continue
+			}
+			bmCur, _ := cpCur[bucket].(map[string]any)
+			if bmCur == nil {
+				bmCur = map[string]any{}
+			}
+			for val, entry := range bmInc {
+				if _, exists := bmCur[val]; !exists {
+					bmCur[val] = entry
+					changed = true
+				}
+			}
+			cpCur[bucket] = bmCur
+		}
+		if changed {
+			cur["contact_provenance"] = cpCur
+		}
+	}
+	if !changed {
+		return existingJSON
+	}
+	b, err := json.Marshal(cur)
+	if err != nil {
+		return existingJSON
+	}
+	return string(b)
 }
 
 // RecordSourceRun is source_stats.record_run (global table, one atomic upsert per source).
