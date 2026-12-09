@@ -214,3 +214,27 @@ func TestScanSiteRecordsPerContactSourceAndMethod(t *testing.T) {
 		t.Fatalf("unexpected phone provenance: %+v", ph)
 	}
 }
+
+func TestShouldNeedsReviewWebsiteAcrossTLDs(t *testing.T) {
+	prof := searchprofile.PresetEducationICloudEMS()
+	prof.IsLegacyDefault = false
+
+	// 1. Credible institution on .com TLD with supporting head & edu page evidence -> needs_review=true.
+	comLead := &Lead{Company: "Sophia College For Women", Website: "https://sophiacollegemumbai.com", City: "Mumbai"}
+	comID := leadweb.PageIdentity{Title: "Sophia College Mumbai | Official Portal", Description: "Admissions and academics in Mumbai."}
+	if !shouldNeedsReviewWebsite(comLead, comLead.Website, comID, "website_body_only_mention", prof) {
+		t.Fatal("expected credible .com institution with supporting page evidence to enter needs_review")
+	}
+
+	// 2. .com TLD with website_unfetched (no page evidence) -> false (TLD/city alone insufficient).
+	if shouldNeedsReviewWebsite(comLead, comLead.Website, leadweb.PageIdentity{}, "website_unfetched", prof) {
+		t.Fatal("unfetched .com site must not enter needs_review without live page evidence")
+	}
+
+	// 3. Foreign rep office protection preserved even if title shares tokens.
+	foreignOffice := &Lead{Company: "IE University - India & South Asia Office", Website: "https://ie.edu", City: "Mumbai"}
+	foreignID := leadweb.PageIdentity{Title: "IE University India Office", Description: "Admissions office in Mumbai."}
+	if shouldNeedsReviewWebsite(foreignOffice, foreignOffice.Website, foreignID, "website_name_mismatch", prof) {
+		t.Fatal("foreign_rep_office must remain blocked from needs_review")
+	}
+}

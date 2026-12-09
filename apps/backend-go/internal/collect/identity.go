@@ -179,14 +179,28 @@ func flipHTTPScheme(raw string) string {
 	}
 }
 
-// shouldNeedsReviewWebsite routes borderline official-domain mismatches to human review
-// instead of silently discarding the lead at quality_gate.
+// shouldNeedsReviewWebsite routes borderline institution-domain mismatches to human review
+// instead of silently discarding the lead at quality_gate. Never uses TLD alone as proof
+// of legitimacy; requires supporting identity evidence and preserves foreign-entity guards.
 func shouldNeedsReviewWebsite(l *Lead, site string, id leadweb.PageIdentity, reason string, tr *searchprofile.SearchProfile) bool {
 	if l == nil || strings.TrimSpace(site) == "" {
 		return false
 	}
-	if !leadweb.IsOfficialInstitutionDomain(site) {
+	dom := hostOf(site)
+	if dom == "" || leadweb.IsPlatformOrDirectoryDomain(dom) {
 		return false
+	}
+	if tr != nil && leadweb.MatchesDomainList(dom, tr.ExclusionRules.ExcludedDomains) {
+		return false
+	}
+	// Preserve foreign-entity and India geography protections.
+	if tr != nil && !tr.IsLegacyDefault {
+		if scope, _ := ClassifyIndiaGeoEntityScope(l); scope == "foreign_rep_office" {
+			return false
+		}
+		if v := judgeLeadGeography(l, "", tr); !v.keep {
+			return false
+		}
 	}
 	switch reason {
 	case "website_name_mismatch", "website_body_only_mention", "website_listing_or_directory_page",
@@ -195,25 +209,46 @@ func shouldNeedsReviewWebsite(l *Lead, site string, id leadweb.PageIdentity, rea
 	default:
 		return false
 	}
+
 	company := strings.TrimSpace(l.Company)
+	eduVerdictOK, _ := leadweb.EduEntityVerdict(company, site, "")
+	if !eduVerdictOK {
+		return false
+	}
+
+	officialTLD := leadweb.IsOfficialInstitutionDomain(site)
 	head := strings.ToLower(id.Title + " " + id.OgTitle + " " + id.H1 + " " + id.OrgName + " " + id.SiteName)
 	city := strings.ToLower(strings.TrimSpace(l.City))
-	if leadweb.SoftAcronymDomainMatch(company, site) {
-		return true
-	}
-	// Homepage/title shares a distinctive brand token with the listing name.
+	acronymHit := leadweb.SoftAcronymDomainMatch(company, site)
+	brandHit := false
 	for _, tok := range leadweb.DistinctiveEduTokens(company) {
 		if len(tok) >= 4 && strings.Contains(head, tok) {
-			return true
+			brandHit = true
+			break
 		}
 	}
-	if city != "" && (strings.Contains(head, city) || strings.Contains(strings.ToLower(id.Description), city)) {
-		if ok, _ := leadweb.EduEntityVerdict(company, site, ""); ok {
+
+	if officialTLD {
+		if acronymHit || brandHit {
 			return true
 		}
+		if city != "" && (strings.Contains(head, city) || strings.Contains(strings.ToLower(id.Description), city)) {
+			return true
+		}
+		return false
 	}
-	_ = tr
-	return false
+
+	// Non-academic TLDs (.com, .org, .in, .university, etc.) must have live page
+	// identity evidence (never unfetched, never TLD/city alone).
+	if reason == "website_unfetched" || (!acronymHit && !brandHit) {
+		return false
+	}
+	pageText := strings.ToLower(head + " " + id.Description + " " + id.PlainText)
+	return strings.Contains(pageText, "university") ||
+		strings.Contains(pageText, "college") ||
+		strings.Contains(pageText, "institute") ||
+		strings.Contains(pageText, "admissions") ||
+		strings.Contains(pageText, "academics")
 }
 
 func stampNeedsReview(l *Lead, site, canonical, reason string, id leadweb.PageIdentity) {
