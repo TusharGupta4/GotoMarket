@@ -24,6 +24,12 @@ import { InvestorIntelligencePanel } from "@/components/investor-intelligence-pa
 import { useLead, useLeadTimeline, useLeadIntelligence, useLeadIntelligenceTimeline, useAnalyzeCompany, useUpdateLead, useUpdateStatus, useDeleteLead } from "@/lib/hooks"
 import { enrichLead, type EnrichAction } from "@/lib/api"
 import { parseScoreBreakdown, scoreLabel } from "@/lib/score-breakdown"
+import {
+  formatModuleStatus,
+  formatOutreach,
+  formatStudentStrength,
+  parseInstitutionIntel,
+} from "@/lib/institution-intel"
 import { useQueryClient } from "@tanstack/react-query"
 import { queryKeys } from "@/lib/query-client"
 
@@ -311,6 +317,7 @@ export default function LeadDetailPage() {
   const tier = lead.score_tier || "cold"
   const location = [lead.city, lead.state].filter(Boolean).join(", ")
   const breakdown = parseScoreBreakdown(lead.field_provenance)
+  const intel = parseInstitutionIntel(lead.field_provenance)
 
   // Parse decision makers
   let decisionMakers: Array<{ name?: string; title?: string; linkedin?: string; email?: string; role?: string }> = []
@@ -360,6 +367,21 @@ export default function LeadDetailPage() {
             <Badge variant="outline" className={TIER_BG[tier]}>
               {breakdown.primaryKind ? scoreLabel(breakdown.primaryKind) : "Score"} {lead.score} · {tier}
             </Badge>
+            {intel.institutionStatus && (
+              <Badge variant="secondary" className="capitalize" data-testid="institution-status">
+                {String(intel.institutionStatus).replace(/_/g, " ")}
+              </Badge>
+            )}
+            {intel.priorityFit?.priority_tier && (
+              <Badge variant="outline" className="capitalize" data-testid="priority-tier">
+                Priority {intel.priorityFit.priority_tier}
+              </Badge>
+            )}
+            {(intel.activeOpportunities?.length ?? 0) > 0 && (
+              <Badge className="bg-amber-600/90 text-white hover:bg-amber-600" data-testid="active-opportunities-badge">
+                Active opportunity · {intel.activeOpportunities!.length}
+              </Badge>
+            )}
             {breakdown.confidence != null && (
               <Badge variant="outline" className="text-muted-foreground">
                 Confidence {Math.round(breakdown.confidence * 100)}%
@@ -427,6 +449,86 @@ export default function LeadDetailPage() {
               {breakdown.unknowns.map(u => (
                 <Badge key={`u-${u}`} variant="outline" className="font-normal text-muted-foreground">{u.replace(/_/g, " ")} · unknown</Badge>
               ))}
+            </div>
+          )}
+
+          {(intel.studentStrength || intel.erpDetection || intel.moduleAvailability || intel.priorityFit || (intel.activeOpportunities?.length ?? 0) > 0) && (
+            <div className="rounded-lg border p-3 space-y-3 text-sm" data-testid="institution-intel-card">
+              <h3 className="text-xs font-medium text-muted-foreground uppercase tracking-wide">Institution intel</h3>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div>
+                  <div className="text-xs text-muted-foreground">Student strength</div>
+                  <div className="font-medium">{formatStudentStrength(intel.studentStrength)}</div>
+                </div>
+                <div>
+                  <div className="text-xs text-muted-foreground">Outreach</div>
+                  <div className="font-medium">{formatOutreach(intel.priorityFit?.outreach_recommendation)}</div>
+                </div>
+                {intel.erpDetection?.vendor && (
+                  <div>
+                    <div className="text-xs text-muted-foreground">Detected ERP / LMS</div>
+                    <div className="font-medium">{intel.erpDetection.vendor}</div>
+                    {(intel.erpDetection.portal_urls?.length ?? 0) > 0 && (
+                      <div className="text-xs text-muted-foreground truncate">
+                        {intel.erpDetection.portal_urls!.slice(0, 2).join(" · ")}
+                      </div>
+                    )}
+                  </div>
+                )}
+                {intel.moduleAvailability && (
+                  <div>
+                    <div className="text-xs text-muted-foreground mb-1">Module availability</div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {(["DES", "QPMS", "QBMS", "ERP"] as const).map((mod) => {
+                        const entry = intel.moduleAvailability?.[mod]
+                        return (
+                          <Badge key={mod} variant="outline" className="text-[10px] font-normal">
+                            {mod}: {formatModuleStatus(entry?.status)}
+                            {entry?.evidence_url ? (
+                              <a className="ml-1 underline" href={entry.evidence_url} target="_blank" rel="noopener">link</a>
+                            ) : null}
+                          </Badge>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+              {intel.priorityFit?.fit_explanation && (
+                <p className="text-xs text-muted-foreground leading-relaxed">{intel.priorityFit.fit_explanation}</p>
+              )}
+              {(intel.moduleFits?.length ?? 0) > 0 && (
+                <div className="space-y-1">
+                  <div className="text-xs text-muted-foreground">Combined module fits</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {intel.moduleFits!.map((mf, i) => (
+                      <Badge key={`mf-${i}`} variant="secondary" className="text-[10px] font-normal">
+                        {String(mf.module_name || mf.module_id || "module")}
+                        {typeof mf.score === "number" ? ` · ${mf.score}` : mf.status ? ` · ${String(mf.status)}` : ""}
+                      </Badge>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {(intel.activeOpportunities?.length ?? 0) > 0 && (
+                <div className="space-y-1.5 border-t pt-2">
+                  <div className="text-xs font-medium text-muted-foreground">Active opportunities</div>
+                  {intel.activeOpportunities!.map((op, i) => (
+                    <div key={`op-${i}`} className="rounded-md border bg-amber-500/5 px-2.5 py-2 text-xs space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium">{op.title || op.signal_type}</span>
+                        {op.strength && <Badge variant="outline" className="text-[10px]">{op.strength.replace(/_/g, " ")}</Badge>}
+                      </div>
+                      {op.summary && <p className="text-muted-foreground">{op.summary}</p>}
+                      {op.source_url && (
+                        <a href={op.source_url} target="_blank" rel="noopener" className="text-muted-foreground underline truncate block">
+                          {op.source_url}
+                        </a>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 

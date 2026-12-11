@@ -323,7 +323,7 @@ export function useAddLead() {
 export function useCollect() {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: ({ query, workspace_id, intent, profile_id, search_profile, discovery_tier, mode, product_id, module_id, track }: {
+    mutationFn: ({ query, workspace_id, intent, profile_id, search_profile, discovery_tier, mode, search_mode, product_id, module_id, track }: {
       query: string
       workspace_id?: string
       intent?: CollectionIntent
@@ -331,6 +331,7 @@ export function useCollect() {
       search_profile?: SearchProfileConfig
       discovery_tier?: 1 | 2
       mode?: "autonomous" | "exploratory"
+      search_mode?: "combined" | "module" | "custom"
       product_id?: string
       module_id?: string
       track?: "customer" | "investor"
@@ -339,12 +340,13 @@ export function useCollect() {
       search_profile,
       discovery_tier,
       mode,
+      search_mode,
       product_id,
       module_id,
       track,
     }),
     onSuccess: (result) => {
-      if (!result.ok && result.clarification_required) {
+      if (!result.ok) {
         window.dispatchEvent(new CustomEvent(COLLECTION_CLARIFICATION_EVENT, {
           detail: result,
         }))

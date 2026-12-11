@@ -39,7 +39,7 @@ export function AddLeadDialog({ open, onOpenChange, onAdded }: Props) {
     setLoading(true)
     setError("")
     const fd = new FormData(form)
-    const data = Object.fromEntries(fd)
+    const data = Object.fromEntries(fd as unknown as Iterable<[string, FormDataEntryValue]>)
     try {
       await addLead(data as Record<string, string>)
       form.reset()

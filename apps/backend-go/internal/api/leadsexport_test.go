@@ -68,15 +68,16 @@ func TestCSVSafeVectors(t *testing.T) {
 
 func TestExportHeaderRow(t *testing.T) {
 	v := loadCSVVectors(t)
-	if len(exportHeader) != 27 {
-		t.Fatalf("%d header titles", len(exportHeader))
+	wantLen := 27 + len(exportHeaderEnrichment)
+	if len(exportHeader) != wantLen {
+		t.Fatalf("%d header titles, want %d", len(exportHeader), wantLen)
 	}
 	var b bytes.Buffer
-	if err := writeExportRow(&b, toAny(exportHeader)); err != nil {
+	if err := writeExportRow(&b, toAny(exportHeader[:27])); err != nil {
 		t.Fatal(err)
 	}
 	if b.String() != v.HeaderLine {
-		t.Errorf("header %q, want %q", b.String(), v.HeaderLine)
+		t.Errorf("legacy header %q, want %q", b.String(), v.HeaderLine)
 	}
 }
 

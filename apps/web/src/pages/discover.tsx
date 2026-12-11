@@ -25,6 +25,7 @@ const PRESETS = [
 ]
 
 type Track = "customer" | "investor"
+type SearchMode = "combined" | "module" | "custom"
 
 function strategyUsable(p: WorkspaceProfile | null | undefined): boolean {
   return !!p && p.status === "approved" && !p.stale_context
@@ -34,6 +35,7 @@ export default function DiscoverPage() {
   const navigate = useNavigate()
   const collect = useCollect()
   const [track, setTrack] = useState<Track>("customer")
+  const [searchMode, setSearchMode] = useState<SearchMode>("combined")
   const [productID, setProductID] = useState("")
   const [moduleID, setModuleID] = useState("")
   const [query, setQuery] = useState("")
@@ -60,11 +62,15 @@ export default function DiscoverPage() {
 
   const targetKind: ProfileKind = track === "investor" ? "investor_target" : "customer_icp"
   const strategyQ = useQuery({
-    queryKey: ["workspace-profiles", "current", targetKind, effectiveProductID, effectiveModuleID],
+    queryKey: ["workspace-profiles", "current", targetKind, effectiveProductID, effectiveModuleID, searchMode],
     queryFn: ({ signal }) =>
       profileAPI.current(targetKind, "approved", signal, {
         product_id: track === "customer" ? effectiveProductID || undefined : undefined,
-        module_id: track === "customer" ? effectiveModuleID || undefined : undefined,
+        // Combined mode uses product-scoped strategy (no module pin).
+        module_id:
+          track === "customer" && searchMode === "module"
+            ? effectiveModuleID || undefined
+            : undefined,
         scope_key: track === "investor" ? "" : undefined,
       }),
   })
@@ -72,13 +78,23 @@ export default function DiscoverPage() {
   const canAutonomous = strategyUsable(strategy) && !!businessQ.data?.profile
 
   const startAutonomous = () => {
+    const mode: SearchMode =
+      track === "customer"
+        ? searchMode === "module" && !effectiveModuleID
+          ? "combined"
+          : searchMode
+        : "module"
     collect.mutate(
       {
         query: "",
         mode: "autonomous",
+        search_mode: mode,
         track,
         product_id: track === "customer" ? effectiveProductID || undefined : undefined,
-        module_id: track === "customer" ? effectiveModuleID || undefined : undefined,
+        module_id:
+          track === "customer" && mode === "module"
+            ? effectiveModuleID || undefined
+            : undefined,
         discovery_tier: 1,
         search_profile: { objective: track === "investor" ? "investors" : "customers" },
       },
@@ -100,6 +116,7 @@ export default function DiscoverPage() {
       {
         query: trimmed,
         mode: "exploratory",
+        search_mode: "custom",
         discovery_tier: 1,
       },
       {
@@ -165,7 +182,31 @@ export default function DiscoverPage() {
             </label>
           </div>
 
-          {track === "customer" && products.length > 0 && (
+          {track === "customer" && (
+            <label className="space-y-1 text-sm block">
+              <span className="text-muted-foreground">Search Mode</span>
+              <select
+                className="h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
+                value={searchMode}
+                onChange={(e) => {
+                  const v = e.target.value
+                  setSearchMode(v === "module" || v === "custom" ? v : "combined")
+                }}
+                aria-label="Search mode"
+              >
+                <option value="combined">Combined (All Modules)</option>
+                <option value="module">Module-Wise</option>
+                <option value="custom">Custom</option>
+              </select>
+              <p className="text-xs text-muted-foreground">
+                {searchMode === "combined" && "Searches across all modules under the selected product in one pass."}
+                {searchMode === "module" && "Searches for a single selected module."}
+                {searchMode === "custom" && "Use Exploratory Search for a free-form query."}
+              </p>
+            </label>
+          )}
+
+          {track === "customer" && products.length > 0 && searchMode !== "custom" && (
             <div className="grid gap-3 sm:grid-cols-2">
               <label className="space-y-1 text-sm">
                 <span className="text-muted-foreground">Product</span>
@@ -185,23 +226,31 @@ export default function DiscoverPage() {
                   ))}
                 </select>
               </label>
-              <label className="space-y-1 text-sm">
-                <span className="text-muted-foreground">Module (optional)</span>
-                <select
-                  className="h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
-                  value={effectiveModuleID}
-                  onChange={(e) => setModuleID(e.target.value)}
-                  aria-label="Module"
-                >
-                  <option value="">Product-wide</option>
-                  {modules.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.name || m.id}
-                    </option>
-                  ))}
-                </select>
-              </label>
+              {searchMode === "module" && (
+                <label className="space-y-1 text-sm">
+                  <span className="text-muted-foreground">Module</span>
+                  <select
+                    className="h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
+                    value={effectiveModuleID}
+                    onChange={(e) => setModuleID(e.target.value)}
+                    aria-label="Module"
+                  >
+                    <option value="">Select module</option>
+                    {modules.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.name || m.id}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
             </div>
+          )}
+
+          {track === "customer" && searchMode === "custom" && (
+            <p className="text-sm text-muted-foreground">
+              Switch to the Exploratory Search tab to run a custom query without a Target Strategy.
+            </p>
           )}
 
           <div className="rounded-md border p-3 space-y-2 text-sm">
@@ -235,8 +284,21 @@ export default function DiscoverPage() {
 
           <Button
             onClick={startAutonomous}
-            disabled={!canAutonomous || collect.isPending}
-            title={!canAutonomous ? "Requires approved non-stale Target Strategy" : undefined}
+            disabled={
+              !canAutonomous ||
+              collect.isPending ||
+              searchMode === "custom" ||
+              (track === "customer" && searchMode === "module" && !effectiveModuleID)
+            }
+            title={
+              searchMode === "custom"
+                ? "Use Exploratory Search for custom queries"
+                : !canAutonomous
+                  ? "Requires approved non-stale Target Strategy"
+                  : track === "customer" && searchMode === "module" && !effectiveModuleID
+                    ? "Select a module for Module-Wise search"
+                    : undefined
+            }
           >
             {collect.isPending && tab === "discover" ? (
               <Loader2 className="size-4 animate-spin" />

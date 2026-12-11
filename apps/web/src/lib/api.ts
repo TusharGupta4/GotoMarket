@@ -786,6 +786,7 @@ export async function submitCollect(
     discovery_tier?: 1 | 2
     target_count?: number
     mode?: "autonomous" | "exploratory"
+    search_mode?: "combined" | "module" | "custom"
     product_id?: string
     module_id?: string
     track?: "customer" | "investor"
@@ -802,6 +803,7 @@ export async function submitCollect(
   if (profileOpts?.search_profile) body.search_profile = profileOpts.search_profile
   if (profileOpts?.discovery_tier) body.discovery_tier = profileOpts.discovery_tier
   if (profileOpts?.target_count) body.target_count = profileOpts.target_count
+  if (profileOpts?.search_mode) body.search_mode = profileOpts.search_mode
   if (profileOpts?.product_id) body.product_id = profileOpts.product_id
   if (profileOpts?.module_id) body.module_id = profileOpts.module_id
   if (profileOpts?.track) body.track = profileOpts.track

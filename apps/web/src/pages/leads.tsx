@@ -32,6 +32,7 @@ import {
   type Lead, type SimilarLeads, type DedupResult, type DedupSuggestion,
 } from "@/lib/api"
 import { EditableCell } from "@/components/editable-cell"
+import { hasActiveOpportunities } from "@/lib/institution-intel"
 
 const TIER_COLORS: Record<string, string> = {
   hot:          "text-red-400",
@@ -150,12 +151,18 @@ export default function LeadsPage() {
   const activeFilterCount = Object.values(f).filter(Boolean).length
 
   const [targetRole, setTargetRole] = useState<string>("all")
+  const [opportunitiesOnly, setOpportunitiesOnly] = useState(false)
   const { data: leads, isLoading, refetch } = useLeads(filters)
   const displayedLeads = useMemo(() => {
-    const list = leads ?? []
-    if (targetRole === "all") return list
-    return list.filter((l) => leadTargetRole(l) === targetRole)
-  }, [leads, targetRole])
+    let list = leads ?? []
+    if (targetRole !== "all") {
+      list = list.filter((l) => leadTargetRole(l) === targetRole)
+    }
+    if (opportunitiesOnly) {
+      list = list.filter((l) => hasActiveOpportunities(l.field_provenance))
+    }
+    return list
+  }, [leads, targetRole, opportunitiesOnly])
   const { data: stats } = useStats()
   const { data: filterOptions } = useFilters()
   const { data: audiences = [] } = useAudiences()
@@ -533,6 +540,18 @@ export default function LeadsPage() {
               <SelectItem value="partner">Partners</SelectItem>
             </SelectContent>
           </Select>
+
+          <Button
+            variant={opportunitiesOnly ? "secondary" : "outline"}
+            size="sm"
+            className="h-7 text-xs px-2"
+            onClick={() => setOpportunitiesOnly((v) => !v)}
+            title="Show institutions with active opportunity signals"
+            data-testid="filter-active-opportunities"
+          >
+            <Flame className="size-3" />
+            Opportunities
+          </Button>
 
           {/* Advanced filters */}
           <Popover>

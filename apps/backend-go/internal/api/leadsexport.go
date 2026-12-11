@@ -20,8 +20,8 @@ import (
 // exportLimit is the row cap of routers/leads.py export_csv.
 const exportLimit = 10000
 
-// exportHeader is the 27-title header row, in Python order.
-var exportHeader = []string{
+// exportHeader is the legacy 27-title header row (Python order), plus Batch 1 / Step 7 enrichments.
+var exportHeader = append([]string{
 	"Company", "Website", "Email", "Phone", "City", "State", "Address",
 	"Specialization", "Description", "Industry Tags",
 	"Score", "Tier", "Status", "Source",
@@ -29,7 +29,7 @@ var exportHeader = []string{
 	"Founded Year", "Technologies", "Funding Stage", "Revenue Range",
 	"Glassdoor Rating", "Decision Makers",
 	"Secondary Emails", "Secondary Phones", "Notes",
-}
+}, exportHeaderEnrichment...)
 
 // plainNumber is export.py _PLAIN_NUMBER. Python's "$" also matches before a
 // final newline, hence the optional "\n".
@@ -103,7 +103,7 @@ func intv(p *int64) any {
 	return *p
 }
 
-// exportCells lists a lead's 27 cells in header order, csv_safe applied.
+// exportCells lists a lead's legacy cells + Batch 1 / opportunity enrichment cells.
 func exportCells(l leadsread.Lead) []any {
 	cells := []any{
 		l.Company, strv(l.Website), strv(l.Email), strv(l.Phone), strv(l.City),
@@ -119,7 +119,7 @@ func exportCells(l leadsread.Lead) []any {
 	for i, c := range cells {
 		cells[i] = csvSafe(c)
 	}
-	return cells
+	return append(cells, exportEnrichmentCells(l)...)
 }
 
 // registerExport registers GET /api/export/csv (current_workspace only).
