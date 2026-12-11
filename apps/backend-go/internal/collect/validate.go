@@ -286,14 +286,11 @@ func cleanPhone(l *Lead, rejectForeign bool) {
 	switch phone {
 	case "1234567890", "0000000000", "9999999999":
 		l.Phone = ""
+		return
 	}
-	if rejectForeign {
-		for _, p := range nonIndiaPrefixes {
-			if strings.HasPrefix(phone, p) {
-				l.Phone = ""
-				break
-			}
-		}
+	if rejectForeign && isForeignPhoneForIndia(phone) {
+		l.Phone = ""
+		return
 	}
 	digits := 0
 	for _, r := range phone {
@@ -305,6 +302,44 @@ func cleanPhone(l *Lead, rejectForeign bool) {
 		l.Phone = ""
 	}
 }
+
+// isForeignPhoneForIndia rejects US/AU/UK-style numbers in India-scoped discovery.
+// Keeps Indian +91 / 10-digit mobiles; clears +1/+61 prefixes and NANP forms like 949-xxx-xxxx.
+func isForeignPhoneForIndia(phone string) bool {
+	p := pyStrip(phone)
+	if p == "" {
+		return false
+	}
+	for _, pref := range nonIndiaPrefixes {
+		if strings.HasPrefix(p, pref) {
+			return true
+		}
+	}
+	// Explicit +91 / 0-trunk Indian numbers are never foreign.
+	if strings.HasPrefix(p, "+91") || strings.HasPrefix(p, "91") && len(digitsOnly(p)) >= 12 {
+		return false
+	}
+	d := digitsOnly(p)
+	// Preserve Indian 1800/1860 toll-free numbers (11 digits starting with 1) before NANP check.
+	if strings.HasPrefix(d, "1800") || strings.HasPrefix(d, "1860") {
+		return false
+	}
+	// Check NANP 3-3-4 local form (e.g. 949-555-1234, (949) 555-1234) before 10-digit mobile check
+	// because 949 area code starts with 9.
+	if usNANPLocal.Match(p) {
+		return true
+	}
+	if len(d) == 10 && d[0] >= '6' && d[0] <= '9' {
+		return false // Indian mobile
+	}
+	// 11-digit NANP starting with 1
+	if len(d) == 11 && d[0] == '1' {
+		return true
+	}
+	return false
+}
+
+var usNANPLocal = mustRx(`(?i)^(?:\+?1[\s.-]?)?\(?[2-9]\d{2}\)?[\s.-]\d{3}[\s.-]\d{4}$`)
 
 func isPyDigitRune(r rune) bool { return unicode.IsDigit(r) }
 
@@ -422,13 +457,21 @@ func ValidateLead(l *Lead) (bool, string) {
 		}
 	}
 	present := func(s string) bool { return s != "" && pyStrip(s) != "" && s != "N/A" }
+	// Listicle / editorial headlines without durable org identity stay rejected (profile-active only).
+	if profileActive && isListicleOrgTitle(l.Company) && !hasOrgIdentity(l) {
+		return false, "listicle_title"
+	}
 	if !present(l.Website) && !present(l.Email) && !present(l.Phone) && !present(l.LinkedinURL) {
-		// Profile-active directory/listing discoveries may retain organization identity with
-		// only a source URL until an official canonical domain is verified.
-		if profileActive && present(l.SourceURL) {
+		// Profile-active: retain genuine Indian institutions with SourceURL, statutory
+		// external_id, or verified identity — do not hard-reject for no_contact_data.
+		if profileActive && retainWithoutContact(l) {
+			StampInstitutionStatus(l)
 			return true, ""
 		}
 		return false, "no_contact_data"
+	}
+	if profileActive {
+		StampInstitutionStatus(l)
 	}
 	return true, ""
 }

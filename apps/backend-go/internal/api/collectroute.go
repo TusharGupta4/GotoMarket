@@ -80,6 +80,7 @@ type collectBody struct {
 	DiscoveryTier int    // 1 = 100 candidates, 2 = 500
 	TargetCount   int    // optional explicit budget; wins over tier when > 0
 	Mode          string // autonomous | exploratory (empty = inferred)
+	SearchMode    string // combined | module | custom (optional; backward-compatible default)
 	ProductID     string
 	ModuleID      string
 	Track         string // customer | investor (optional; defaults from profile/objective)
@@ -279,6 +280,21 @@ func (h *collectRoutes) parse(w http.ResponseWriter, r *http.Request) (collectBo
 			out.Track = strings.ToLower(strings.TrimSpace(s))
 		}
 	}
+	if v, ok := obj.Get("search_mode"); ok && v != nil {
+		if s, isStr := v.(string); !isStr {
+			errs = append(errs, strErr("search_mode", v))
+		} else {
+			mode := wsprofiles.NormalizeSearchMode(s)
+			if mode == "" && strings.TrimSpace(s) != "" {
+				errs = append(errs, httpx.FieldError{
+					Type: "value_error", Loc: []any{"body", "search_mode"}, Input: s,
+					Msg: "Value error, search_mode must be combined, module, or custom",
+				})
+			} else {
+				out.SearchMode = mode
+			}
+		}
+	}
 	if errs != nil {
 		httpx.ValidationError(w, errs...)
 		return collectBody{}, false
@@ -316,6 +332,7 @@ func (h *collectRoutes) start(w http.ResponseWriter, r *http.Request) {
 		resolvedProfile *searchprofile.SearchProfile
 		discoveryCtx    *wsprofiles.DiscoveryContext
 		track           = postintel.TrackCustomer
+		searchMode      = wsprofiles.DefaultSearchMode(body.SearchMode, autonomous, body.ProductID, body.ModuleID, query)
 	)
 
 	if autonomous {
@@ -338,6 +355,9 @@ func (h *collectRoutes) start(w http.ResponseWriter, r *http.Request) {
 		resolvedProfile = sp
 		discoveryCtx = &synth.Context
 		track = synth.Context.DiscoveryTrack
+		if synth.SearchMode != "" {
+			searchMode = synth.SearchMode
+		}
 	} else if body.SearchProfile != nil {
 		resolvedProfile = searchprofile.Resolve(r.Context(), query, body.SearchProfile, nil)
 	}
@@ -414,12 +434,13 @@ func (h *collectRoutes) start(w http.ResponseWriter, r *http.Request) {
 			"business_objective":       discoveryCtx.BusinessObjective,
 			"discovery_track":          discoveryCtx.DiscoveryTrack,
 			"mode":                     discoveryCtx.Mode,
+			"search_mode":              searchMode,
 			"synthesized_plan":         discoveryCtx.SynthesizedPlan,
 		})
 	} else if autonomous {
-		intentJSON = collect.MergeDiscoveryContextPins(intentJSON, map[string]any{"mode": "autonomous"})
+		intentJSON = collect.MergeDiscoveryContextPins(intentJSON, map[string]any{"mode": "autonomous", "search_mode": searchMode})
 	} else {
-		intentJSON = collect.MergeDiscoveryContextPins(intentJSON, map[string]any{"mode": "exploratory"})
+		intentJSON = collect.MergeDiscoveryContextPins(intentJSON, map[string]any{"mode": "exploratory", "search_mode": searchMode})
 	}
 
 	var queueID int64
@@ -490,8 +511,9 @@ func (h *collectRoutes) start(w http.ResponseWriter, r *http.Request) {
 }
 
 type autonomousSynth struct {
-	Query   string
-	Context wsprofiles.DiscoveryContext
+	Query      string
+	Context    wsprofiles.DiscoveryContext
+	SearchMode string
 }
 
 func (h *collectRoutes) synthesizeAutonomous(ctx context.Context, workspaceID string, body collectBody) (autonomousSynth, *searchprofile.SearchProfile, error) {
@@ -533,9 +555,15 @@ func (h *collectRoutes) synthesizeAutonomous(ctx context.Context, workspaceID st
 	}
 
 	productID, moduleID := body.ProductID, body.ModuleID
+	searchMode := wsprofiles.DefaultSearchMode(body.SearchMode, true, productID, moduleID, "")
 	scopeKey := ""
 	if kind == wsprofiles.KindCustomerICP {
-		scopeKey = wsprofiles.BuildScopeKey(kind, productID, moduleID)
+		if searchMode == wsprofiles.SearchModeCombined {
+			// Product-scoped strategy for all-module persona merge.
+			scopeKey = wsprofiles.BuildScopeKey(kind, productID, "")
+		} else {
+			scopeKey = wsprofiles.BuildScopeKey(kind, productID, moduleID)
+		}
 	}
 	target, targetProf, err := svc.LoadUsableTarget(ctx, workspaceID, kind, scopeKey)
 	if err != nil {
@@ -549,7 +577,7 @@ func (h *collectRoutes) synthesizeAutonomous(ctx context.Context, workspaceID st
 	if product.ID != "" {
 		productID = product.ID
 	}
-	if module.ID != "" {
+	if searchMode != wsprofiles.SearchModeCombined && module.ID != "" {
 		moduleID = module.ID
 	}
 
@@ -569,7 +597,15 @@ func (h *collectRoutes) synthesizeAutonomous(ctx context.Context, workspaceID st
 	sp.DiscoveryMode = "autonomous"
 	sp.IsLegacyDefault = false
 	wsprofiles.ApplyToSearchProfile(sp, biz, target, kind)
-	wsprofiles.ApplyProductModuleContext(sp, biz, productID, moduleID)
+	if searchMode == wsprofiles.SearchModeCombined && productID != "" {
+		modules := wsprofiles.ModulesUnderProduct(biz, productID)
+		wsprofiles.ApplyCombinedProductContext(sp, biz, productID)
+		wsprofiles.ApplyCombinedModuleResearch(&plan, product, modules)
+		moduleID = "" // combined: no single-module pin
+		sp.ModuleID = ""
+	} else {
+		wsprofiles.ApplyProductModuleContext(sp, biz, productID, moduleID)
+	}
 	wsprofiles.ApplySynthesizedPlanToProfileWithTarget(sp, plan, kind, target)
 	// Autonomous profiles must not merge SaaS/edu legacy presets via Resolve.
 	sp = wsprofiles.FinalizeAutonomousProfile(sp, core)
@@ -585,7 +621,7 @@ func (h *collectRoutes) synthesizeAutonomous(ctx context.Context, workspaceID st
 		Mode:                   "autonomous",
 		SynthesizedPlan:        plan,
 	}
-	return autonomousSynth{Query: core, Context: dctx}, sp, nil
+	return autonomousSynth{Query: core, Context: dctx, SearchMode: searchMode}, sp, nil
 }
 
 func findAutonomousProductModule(biz wsprofiles.BusinessData, productID, moduleID string) (wsprofiles.Product, wsprofiles.Module, error) {

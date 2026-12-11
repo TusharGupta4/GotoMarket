@@ -741,15 +741,29 @@ func (j *job) run(ctx context.Context) error {
 			targetSummary["qual:"+string(qa.State)]++
 		}
 		if l.ScoreTier == "unqualified" {
-			unq = append(unq, l)
-			if profileActive {
-				reason := "unqualified_score"
-				if strings.Contains(l.FieldProvenance, `"qualification_state":"rejected"`) {
-					reason = "qualification_rejected"
+			// Retain genuine Indian institutions regardless of product_fit unknown/low,
+			// small size, or existing ERP — still reject foreign/K-12/coaching/listicles.
+			if profileActive && retainGenuineInstitutionAtGate(l) {
+				l.ScoreTier = "cold"
+				StampInstitutionStatus(l)
+				qualified = append(qualified, l)
+				targetSummary["qual:retained_low_fit"]++
+				tt := or(l.TargetType, "customer")
+				targetSummary[tt]++
+			} else {
+				unq = append(unq, l)
+				if profileActive {
+					reason := "unqualified_score"
+					if strings.Contains(l.FieldProvenance, `"qualification_state":"rejected"`) {
+						reason = "qualification_rejected"
+					}
+					rejectedDetails = append(rejectedDetails, dict{{"company", l.Company}, {"reason", reason}, {"target_type", or(l.TargetType, "customer")}, {"website", l.Website}})
 				}
-				rejectedDetails = append(rejectedDetails, dict{{"company", l.Company}, {"reason", reason}, {"target_type", or(l.TargetType, "customer")}, {"website", l.Website}})
 			}
 		} else {
+			if profileActive {
+				StampInstitutionStatus(l)
+			}
 			qualified = append(qualified, l)
 			if profileActive {
 				tt := or(l.TargetType, "customer")

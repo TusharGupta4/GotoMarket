@@ -22,8 +22,10 @@ import (
 type jobFitContext struct {
 	Pins           companyintel.FitPins
 	Module         companyintel.ModuleFitInput
+	Modules        []companyintel.ModuleFitInput // combined search_mode: all modules under product
 	Investor       companyintel.InvestorFitInput
 	Track          string
+	SearchMode     string
 	Profile        *searchprofile.SearchProfile
 	BusinessLoaded bool
 }
@@ -51,6 +53,7 @@ func loadJobFitContext(ctx context.Context, pool *pgxpool.Pool, workspaceID, col
 	})
 	productID, moduleID := extractJobProductModule(intentRaw)
 	stratID, stratVer := extractJobStrategyPins(intentRaw)
+	out.SearchMode = extractJobSearchMode(intentRaw)
 	out.Pins.ProductID = productID
 	out.Pins.ModuleID = moduleID
 	out.Pins.TargetStrategyID = stratID
@@ -68,6 +71,21 @@ func loadJobFitContext(ctx context.Context, pool *pgxpool.Pool, workspaceID, col
 			Description: mr.Description, Capabilities: mr.Capabilities,
 			ProblemsSolved: mr.ProblemsSolved, UseCases: mr.UseCases,
 			Workflows: mr.Workflows, Personas: mr.Personas, Keywords: mr.Keywords,
+		}
+		if out.SearchMode == wsprofiles.SearchModeCombined && productID != "" {
+			for _, mod := range wsprofiles.ModulesUnderProduct(biz, productID) {
+				out.Modules = append(out.Modules, companyintel.ModuleFitInput{
+					ProductID: productID, ModuleID: mod.ID,
+					ProductName: mr.ProductName, ModuleName: mod.Name,
+					Description: strings.TrimSpace(mod.Description),
+					Capabilities: factTextsOf(mod.Capabilities),
+					ProblemsSolved: factTextsOf(mod.ProblemsSolved),
+					UseCases: factTextsOf(mod.UseCases),
+					Workflows: factTextsOf(mod.Workflows),
+					Personas: factTextsOf(mod.Personas),
+					Keywords: append([]string{}, mod.Keywords...),
+				})
+			}
 		}
 		out.Investor = companyintel.InvestorFitInput{
 			BusinessSectors:  append([]string{}, biz.Industries...),
@@ -204,12 +222,31 @@ func applyCustomerFitAfterIntel(ctx context.Context, pool *pgxpool.Pool, workspa
 		assessment = companyintel.AssessProductFit(intel, fitCtx.Module, pins, now)
 		_, _ = companyintel.SaveProductFitCached(ctx, pool, workspaceID, assessment, companyintel.DefaultCacheTTL, now)
 	}
+	// Combined mode: assess each module independently with isolated FitCacheKey module_id pins.
+	var moduleFits []map[string]any
+	if fitCtx.SearchMode == wsprofiles.SearchModeCombined && len(fitCtx.Modules) > 0 {
+		for _, mod := range fitCtx.Modules {
+			mp := pins
+			mp.ProductID = fitCtx.Pins.ProductID
+			mp.ModuleID = mod.ModuleID
+			ma, mhit, _ := companyintel.LoadProductFitCached(ctx, pool, workspaceID, lead.Website, lead.Company, mp, now)
+			if !mhit {
+				ma = companyintel.AssessProductFit(intel, mod, mp, now)
+				_, _ = companyintel.SaveProductFitCached(ctx, pool, workspaceID, ma, companyintel.DefaultCacheTTL, now)
+			}
+			entry := map[string]any{"module_id": mod.ModuleID, "module_name": mod.ModuleName, "status": ma.Status}
+			if ma.Score != nil {
+				entry["score"] = *ma.Score
+			}
+			moduleFits = append(moduleFits, entry)
+		}
+	}
 	return restampLeadScores(ctx, pool, workspaceID, lead, fitCtx, now, func(bd *leadscore.ScoreBreakdown) {
 		leadscore.ApplyFitScores(bd, assessment.Score, nil, nil, nil)
 		if assessment.Score == nil {
 			bd.Unknowns = appendUniqueStr(bd.Unknowns, "product_fit")
 		}
-	}, "product_fit:"+string(assessment.EvidenceStatus))
+	}, "product_fit:"+string(assessment.EvidenceStatus), assessment.Score, moduleFits)
 }
 
 // applyInvestorFitAfterIntel assesses Thesis Alignment and restamps lead scores.
@@ -228,7 +265,7 @@ func applyInvestorFitAfterIntel(ctx context.Context, pool *pgxpool.Pool, workspa
 		if assessment.ThesisAlignment == nil {
 			bd.Unknowns = appendUniqueStr(bd.Unknowns, "thesis_alignment")
 		}
-	}, "thesis_alignment:"+string(assessment.EvidenceStatus))
+	}, "thesis_alignment:"+string(assessment.EvidenceStatus), nil, nil)
 }
 
 func restampLeadScores(
@@ -240,14 +277,17 @@ func restampLeadScores(
 	now time.Time,
 	apply func(*leadscore.ScoreBreakdown),
 	reason string,
+	customerFitScore *int,
+	moduleFits []map[string]any,
 ) error {
 	return tenancy.InWorkspace(ctx, pool, workspaceID, func(tx pgx.Tx) error {
-		var prov, companyEntityID string
+		var prov, companyEntityID, email, phone, contactPerson string
 		var score int
 		err := tx.QueryRow(ctx, `
-			SELECT COALESCE(field_provenance,''), COALESCE(score,0), COALESCE(company_entity_id::text,'')
+			SELECT COALESCE(field_provenance,''), COALESCE(score,0), COALESCE(company_entity_id::text,''),
+			       COALESCE(email,''), COALESCE(phone,''), COALESCE(contact_person,'')
 			FROM leads WHERE workspace_id=$1 AND id=$2 FOR UPDATE`,
-			workspaceID, lead.ID).Scan(&prov, &score, &companyEntityID)
+			workspaceID, lead.ID).Scan(&prov, &score, &companyEntityID, &email, &phone, &contactPerson)
 		if err != nil {
 			return err
 		}
@@ -308,7 +348,20 @@ func restampLeadScores(
 		if bd.GeographyAlignment != nil {
 			fitSummary["geography_alignment"] = *bd.GeographyAlignment
 		}
-		prov = workbook.MergeFieldProvenance(prov, map[string]any{"phase4_fit": fitSummary})
+		extraProv := map[string]any{"phase4_fit": fitSummary}
+		if fitCtx.Track != TrackInvestor {
+			pri := priorityInputFromProvenance(prov, email, phone, contactPerson, customerFitScore)
+			priority := companyintel.ComputePriorityFit(pri, fitCtx.Pins, now)
+			fitSummary["priority_tier"] = priority.PriorityTier
+			fitSummary["outreach_recommendation"] = priority.OutreachRecommendation
+			fitSummary["fit_explanation"] = priority.FitExplanation
+			extraProv["priority_fit"] = priority
+		}
+		if len(moduleFits) > 0 {
+			fitSummary["module_fits"] = moduleFits
+			extraProv["module_fits"] = moduleFits
+		}
+		prov = workbook.MergeFieldProvenance(prov, extraProv)
 
 		_, err = tx.Exec(ctx, `
 			UPDATE leads SET score=$1, field_provenance=$2, updated_at=now()
@@ -337,4 +390,70 @@ func appendUniqueStr(xs []string, v string) []string {
 		}
 	}
 	return append(xs, v)
+}
+
+func extractJobSearchMode(intentDetails string) string {
+	if strings.TrimSpace(intentDetails) == "" {
+		return ""
+	}
+	var m map[string]any
+	if json.Unmarshal([]byte(intentDetails), &m) != nil {
+		return ""
+	}
+	s, _ := m["search_mode"].(string)
+	return wsprofiles.NormalizeSearchMode(s)
+}
+
+func factTextsOf(facts []wsprofiles.Fact) []string {
+	if len(facts) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(facts))
+	for _, f := range facts {
+		if t := strings.TrimSpace(f.Text); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func priorityInputFromProvenance(prov, email, phone, contactPerson string, fitScore *int) companyintel.PriorityFitInput {
+	in := companyintel.PriorityFitInput{
+		HasDecisionMaker: strings.TrimSpace(contactPerson) != "",
+		HasPhoneOrEmail:  strings.TrimSpace(email) != "" || strings.TrimSpace(phone) != "",
+		FitScore:         fitScore,
+	}
+	if strings.TrimSpace(prov) == "" {
+		return in
+	}
+	var pm map[string]any
+	if json.Unmarshal([]byte(prov), &pm) != nil {
+		return in
+	}
+	if ss, ok := pm["student_strength"].(map[string]any); ok {
+		if st, ok := ss["status"].(string); ok {
+			in.StudentStrengthStatus = st
+		}
+		if v, ok := ss["value"].(float64); ok && v > 0 {
+			iv := int(v)
+			in.StudentStrengthValue = &iv
+		}
+	}
+	if erp, ok := pm["erp_detection"].(map[string]any); ok {
+		if v, _ := erp["vendor"].(string); strings.TrimSpace(v) != "" {
+			in.HasERPPublic = true
+		} else if urls, ok := erp["portal_urls"].([]any); ok && len(urls) > 0 {
+			in.HasERPPublic = true
+		}
+	}
+	if mods, ok := pm["module_availability"].(map[string]any); ok {
+		for _, code := range []string{"DES", "QPMS", "QBMS", "ERP"} {
+			if entry, ok := mods[code].(map[string]any); ok {
+				if st, _ := entry["status"].(string); st == "not_found_publicly" {
+					in.MissingModules = append(in.MissingModules, code)
+				}
+			}
+		}
+	}
+	return in
 }

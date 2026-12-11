@@ -57,14 +57,20 @@ func EnrichFromWebsites(ctx context.Context, w Web, leads []*Lead, batchSize int
 		batch := needs[i:min(i+batchSize, total)]
 		res := make([]leadweb.SiteContacts, len(batch))
 		var wg sync.WaitGroup
+		homeHTML := make([]string, len(batch))
 		for k, l := range batch {
 			l.Website = NormalizeURL(l.Website)
 			site := l.Website
+			idx := k
 			goSafe(&wg, "website scan "+site, func() {
-				res[k] = leadweb.ScanSite(site, func(page string) (string, bool) {
+				res[idx] = leadweb.ScanSite(site, func(page string) (string, bool) {
 					return w.Fetch(ctx, page, 2, 12*time.Second)
 				})
-			}, func(error) { res[k] = leadweb.SiteContacts{} })
+				// Homepage HTML for student_strength + ERP fingerprint (no extra paid APIs).
+				if html, ok := w.Fetch(ctx, site, 1, 10*time.Second); ok {
+					homeHTML[idx] = html
+				}
+			}, func(error) { res[idx] = leadweb.SiteContacts{} })
 		}
 		wg.Wait()
 		for k, l := range batch {
@@ -90,6 +96,13 @@ func EnrichFromWebsites(ctx context.Context, w Web, leads []*Lead, batchSize int
 			}
 			if r.Description != "" && l.Description == "" {
 				l.Description = r.Description
+			}
+			if p := effectiveLeadProfile(l); p != nil && !p.IsLegacyDefault {
+				if html := homeHTML[k]; html != "" {
+					ApplyHigherEdFingerprintFromHTML(l, html, l.Website)
+				} else if r.Description != "" {
+					ApplyStudentStrengthFromText(l, r.Description, l.Website, "official_website", false)
+				}
 			}
 		}
 		if report != nil && ctx.Err() == nil {
