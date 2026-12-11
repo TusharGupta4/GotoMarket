@@ -155,6 +155,24 @@ func (p PgLedger) SetTier(ctx context.Context, id string, tier int) error {
 	})
 }
 
+// LoadCityRotation reads durable pan-India city cursor from workspace_settings (RLS).
+func (p PgLedger) LoadCityRotation(ctx context.Context, strategyID, track string) (CityRotationState, error) {
+	var st CityRotationState
+	err := p.tx(ctx, func(_ *gen.Queries, tx pgx.Tx) error {
+		var e error
+		st, e = LoadCityRotationState(ctx, tx, p.WS, strategyID, track)
+		return e
+	})
+	return st, err
+}
+
+// SaveCityRotation upserts durable pan-India city cursor into workspace_settings (RLS).
+func (p PgLedger) SaveCityRotation(ctx context.Context, strategyID, track string, st CityRotationState) error {
+	return p.tx(ctx, func(_ *gen.Queries, tx pgx.Tx) error {
+		return SaveCityRotationState(ctx, tx, p.WS, strategyID, track, st)
+	})
+}
+
 // PgStore is the Store of one workspace.
 type PgStore struct {
 	Pool *pgxpool.Pool

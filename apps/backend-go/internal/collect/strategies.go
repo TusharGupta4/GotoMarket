@@ -192,15 +192,21 @@ func (j *job) searchMaps(ctx context.Context) []*Lead {
 }
 
 // indiaCityRotationPool is the Tier-1/2/3 India city pool for stateful Maps rotation (P1.1).
+// Order is stable: first 8 remain Delhi→Ahmedabad so cross-job cursor tests stay deterministic.
+// Appended cities cover remaining major states/UTs without reordering the existing window.
 var indiaCityRotationPool = []string{
 	// Tier-1
 	"Delhi", "Bangalore", "Mumbai", "Pune", "Hyderabad", "Chennai", "Kolkata", "Ahmedabad",
 	// Tier-2
 	"Jaipur", "Lucknow", "Chandigarh", "Indore", "Bhopal", "Coimbatore", "Nagpur", "Surat",
 	"Vadodara", "Visakhapatnam", "Patna", "Bhubaneswar",
-	// Tier-3
+	// Tier-3 (core)
 	"Mysore", "Madurai", "Ranchi", "Raipur", "Guwahati", "Dehradun", "Mangalore", "Trichy",
 	"Warangal", "Jodhpur", "Amritsar", "Allahabad",
+	// Major state/UT coverage (append-only)
+	"Kochi", "Thiruvananthapuram", "Goa", "Jammu", "Srinagar", "Shimla",
+	"Imphal", "Shillong", "Agartala", "Aizawl", "Kohima", "Itanagar", "Gangtok",
+	"Puducherry", "Port Blair",
 }
 
 func indiaDiscoveryCities(track *searchprofile.SearchProfile, query string) []string {
@@ -242,13 +248,19 @@ func rotateIndiaCities(pool []string, resume *DiscoveryResume, maxN int) []strin
 	for _, c := range resume.VisitedCities {
 		visited[strings.ToLower(strings.TrimSpace(c))] = true
 	}
+	// Full cycle complete — clear visited and bump cycle before the next window.
+	if len(visited) >= len(pool) {
+		resume.VisitedCities = nil
+		visited = map[string]bool{}
+		resume.CycleNumber++
+	}
 	start := resume.CityCursor % len(pool)
 	out := make([]string, 0, maxN)
 	for i := 0; i < len(pool) && len(out) < maxN; i++ {
 		idx := (start + i) % len(pool)
 		city := pool[idx]
 		key := strings.ToLower(city)
-		if visited[key] && len(visited) < len(pool) {
+		if visited[key] {
 			continue
 		}
 		out = append(out, city)
@@ -256,9 +268,7 @@ func rotateIndiaCities(pool []string, resume *DiscoveryResume, maxN int) []strin
 		resume.VisitedCities = appendUniqueCity(resume.VisitedCities, city)
 	}
 	if len(out) == 0 {
-		// Full cycle complete — reset visited and take next window.
-		resume.VisitedCities = nil
-		visited = map[string]bool{}
+		// Safety: empty selection after partial visited set — take from cursor.
 		for i := 0; i < len(pool) && len(out) < maxN; i++ {
 			idx := (start + i) % len(pool)
 			city := pool[idx]
@@ -294,9 +304,16 @@ func (j *job) searchMapsForTrack(ctx context.Context, track *searchprofile.Searc
 	if len(cities) == 0 {
 		return nil
 	}
-	// Stateful city rotation (P1.1): prefer unvisited Tier-1/2/3 cities across runs.
-	if len(cities) > 4 {
-		cities = rotateIndiaCities(cities, &j.plan.Resume, 4)
+	// Stateful pan-India rotation (Step 2): load durable (ws, strategy, track) cursor,
+	// rotate a bounded batch, persist workspace_settings + job intent_details.
+	// Single-city overrides (e.g. "Colleges in Mumbai") skip load/save entirely.
+	if IsPanIndiaCityRotation(track, j.query) {
+		j.loadIndiaCityRotation(ctx)
+		before := snapshotCityCursor(j.plan.Resume)
+		poolSize := len(cities)
+		cities = rotateIndiaCities(cities, &j.plan.Resume, indiaCityRotationMaxN)
+		j.saveIndiaCityRotation(ctx)
+		j.setStrategyDetail("maps", "city_rotation", cityRotationCoverage(cities, before, j.plan.Resume, poolSize))
 		j.persistDiscoveryResume(ctx)
 	}
 	var leads []*Lead

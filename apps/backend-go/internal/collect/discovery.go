@@ -57,6 +57,8 @@ type DiscoveryResume struct {
 	CityCursor int `json:"city_cursor,omitempty"`
 	// VisitedCities records cities already queried across resumed / consecutive runs.
 	VisitedCities []string `json:"visited_cities,omitempty"`
+	// CycleNumber increments each time the India city pool wraps after a full visit set.
+	CycleNumber int `json:"cycle_number,omitempty"`
 }
 
 // ResolveDiscoveryTarget maps tier / explicit target_count to a hard stop budget.

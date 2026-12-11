@@ -49,4 +49,7 @@ func TestRotateIndiaCitiesResetsAfterFullCycle(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("expected reset window, got %v", got)
 	}
+	if resume.CycleNumber != 1 {
+		t.Fatalf("cycle_number=%d want 1", resume.CycleNumber)
+	}
 }

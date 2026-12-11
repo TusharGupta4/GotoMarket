@@ -397,8 +397,9 @@ func (h *collectRoutes) start(w http.ResponseWriter, r *http.Request) {
 	} else {
 		tier, target = collect.ResolveDiscoveryTarget(body.DiscoveryTier, body.TargetCount)
 	}
+	resume := collect.DiscoveryResume{StrategyPages: map[string]int{}}
 	intentJSON = collect.MergeDiscoveryIntoDetails(intentJSON, collect.DiscoveryPlan{
-		Tier: tier, TargetCount: target, Resume: collect.DiscoveryResume{StrategyPages: map[string]int{}},
+		Tier: tier, TargetCount: target, Resume: resume,
 	})
 	intentJSON = collect.MergeCollectionTrackIntoDetails(intentJSON, track, resolvedProfile)
 	if discoveryCtx != nil {
@@ -425,6 +426,29 @@ func (h *collectRoutes) start(w http.ResponseWriter, r *http.Request) {
 	// The ledger row and the queue row commit together or not at all (Python cannot: two databases, so it
 	// compensates with a failed row; here a rolled-back transaction leaves nothing behind).
 	err := wc.Tx(r.Context(), func(tx pgx.Tx) error {
+		// Seed pan-India city cursor from durable workspace_settings (cross-job). Single-city
+		// query overrides skip this so they never corrupt the India-wide rotation cursor.
+		if collect.IsPanIndiaCityRotation(resolvedProfile, query) {
+			strategyID := ""
+			if discoveryCtx != nil {
+				strategyID = discoveryCtx.TargetStrategyID
+			}
+			if st, loadErr := collect.LoadCityRotationState(r.Context(), tx, wc.WorkspaceID, strategyID, track); loadErr == nil {
+				if st.CityCursor > 0 || len(st.VisitedCities) > 0 || st.CycleNumber > 0 {
+					plan := collect.ParseDiscoveryPlan(intentJSON)
+					collect.ApplyCityRotationToResume(&plan.Resume, st)
+					intentJSON = collect.MergeDiscoveryIntoDetails(intentJSON, plan)
+					intentJSON = collect.MergeDiscoveryContextPins(intentJSON, map[string]any{
+						"city_rotation": map[string]any{
+							"city_cursor_before":   st.CityCursor,
+							"visited_cities_count": len(st.VisitedCities),
+							"total_city_pool":      len(collect.IndiaCityRotationPool()),
+							"cycle_number":         st.CycleNumber,
+						},
+					})
+				}
+			}
+		}
 		if err := collectledger.Create(r.Context(), tx, wc.WorkspaceID, jobID, query, decision.Intent, intentJSON, time.Now().UTC()); err != nil {
 			return err
 		}
