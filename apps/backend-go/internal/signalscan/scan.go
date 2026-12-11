@@ -94,10 +94,13 @@ type Counts struct {
 // Lead is the slice of a lead the scan needs. Input is the full lead JSON sent to the
 // Python provider (empty: {"id","company"}).
 type Lead struct {
-	ID      int64
-	Company string
-	Score   *int64
-	Input   json.RawMessage
+	ID              int64
+	Company         string
+	CompanyEntityID string
+	Website         string
+	Description     string
+	Score           *int64
+	Input           json.RawMessage
 }
 
 // ExtractHiringData is monitor._extract_hiring_data over a provider-call result: the
@@ -293,6 +296,7 @@ func Run(ctx context.Context, d Deps) (Counts, error) {
 			break
 		}
 		signals := detectHiring(ctx, d, ws, leads, cap)
+		signals = append(signals, detectOpportunities(ctx, d, ws, leads, cap)...)
 		inserted, err := d.store(ctx, ws, signals)
 		if err != nil {
 			c.WorkspacesFailed++
@@ -331,7 +335,25 @@ func (d Deps) hotWarmLeads(ctx context.Context, ws string, caps Caps) ([]Lead, e
 			}
 			for _, r := range rows {
 				in, _ := json.Marshal(r)
-				out = append(out, Lead{ID: r.ID, Company: r.Company, Score: r.Score, Input: in})
+				desc, website, entityID := "", "", ""
+				if r.Description != nil {
+					desc = *r.Description
+				}
+				if r.Website != nil {
+					website = *r.Website
+				}
+				// company_entity_id may be present on extended JSON; best-effort from Input after marshal.
+				var soft map[string]any
+				_ = json.Unmarshal(in, &soft)
+				if soft != nil {
+					if v, ok := soft["company_entity_id"].(string); ok {
+						entityID = v
+					}
+				}
+				out = append(out, Lead{
+					ID: r.ID, Company: r.Company, Score: r.Score, Input: in,
+					Description: desc, Website: website, CompanyEntityID: entityID,
+				})
 			}
 		}
 		return nil
@@ -357,6 +379,16 @@ func (d Deps) store(ctx context.Context, ws string, signals []Detected) (int, er
 			}
 			if err != nil {
 				return err
+			}
+			// Link company_entity_id when known (or inherit from lead) — zero schema change.
+			if s.CompanyEntityID != "" || s.LeadID > 0 {
+				_, _ = tx.Exec(ctx, `
+					UPDATE signals SET company_entity_id = COALESCE(
+						NULLIF($1, ''),
+						(SELECT company_entity_id FROM leads WHERE workspace_id = $2 AND id = $3)
+					)
+					WHERE workspace_id = $2 AND id = $4 AND company_entity_id IS NULL`,
+					s.CompanyEntityID, ws, s.LeadID, s.ID)
 			}
 			inserted++
 			if d.Hook != nil {

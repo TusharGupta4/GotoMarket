@@ -3,8 +3,10 @@ package collect
 import (
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/leadweb"
+	"github.com/debpalash/OpenGTM/apps/backend-go/internal/signalscan"
 )
 
 // Higher-ed module availability states (exactly three).
@@ -233,7 +235,8 @@ func mergeTechCSV(existing, add string) string {
 	return strings.Join(out, ", ")
 }
 
-// ApplyHigherEdFingerprintFromHTML runs fingerprint + student strength on homepage HTML.
+// ApplyHigherEdFingerprintFromHTML runs fingerprint + student strength + opportunity
+// classification on homepage HTML (compliant official-page signals only).
 func ApplyHigherEdFingerprintFromHTML(l *Lead, html, pageURL string) {
 	if l == nil {
 		return
@@ -242,4 +245,8 @@ func ApplyHigherEdFingerprintFromHTML(l *Lead, html, pageURL string) {
 	det, avail := FingerprintHigherEdTech(html, pageURL, hrefs)
 	StampERPDetection(l, det, avail)
 	ApplyStudentStrengthFromText(l, html, pageURL, "official_website", true)
+	hits := signalscan.ClassifyOpportunityText(html, pageURL, time.Now().UTC())
+	if prov := signalscan.OpportunityHitsToActiveProvenance(hits); len(prov) > 0 {
+		setLeadFieldProvenance(l, map[string]any{"active_opportunities": prov})
+	}
 }

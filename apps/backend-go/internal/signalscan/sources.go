@@ -22,6 +22,11 @@ var signalSources = []signalSource{
 	{"website_monitor", []string{"website_change", "pricing_page_change"}, []string{"content_change_detection"}},
 	{"tech_stack", []string{"tech_change", "new_tech_adopted"}, []string{"technology_fingerprint"}},
 	{"news_search", []string{"news", "funding"}, []string{"source_attribution"}},
+	// Step 7: Higher-Ed active requirements from official notices/careers (no social login scrape).
+	{"hei_opportunity", []string{
+		OppExplicitERPRFPEOI, OppDigitalEvalRequirement, OppExamAutomationNotice,
+		OppNewlyAutonomousStatus, OppERPExamHiring, OppTechUpgradeAnnounce,
+	}, []string{"official_page_attribution", "opportunity_strength_tiers"}},
 }
 
 // Certification is the evidence of a validated source (the fields signal_source_catalog copies).

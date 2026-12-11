@@ -4,6 +4,7 @@ package signalscan
 type Detected struct {
 	ID, WorkspaceID                                            string
 	LeadID                                                     int64
+	CompanyEntityID                                            string // optional FK → company_entities
 	Company, SignalType, Title, Description, Source, SourceURL string
 	Weight                                                     int
 }
