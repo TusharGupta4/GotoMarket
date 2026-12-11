@@ -355,13 +355,25 @@ func restampLeadScores(
 			fitSummary["priority_tier"] = priority.PriorityTier
 			fitSummary["outreach_recommendation"] = priority.OutreachRecommendation
 			fitSummary["fit_explanation"] = priority.FitExplanation
-			extraProv["priority_fit"] = priority
+			extraProv["priority_fit"] = map[string]any{
+				"priority_tier":           priority.PriorityTier,
+				"outreach_recommendation": priority.OutreachRecommendation,
+				"fit_explanation":         priority.FitExplanation,
+				"module_id":               priority.ModuleID,
+				"product_id":              priority.ProductID,
+				"assessed_at":             priority.AssessedAt,
+			}
 		}
 		if len(moduleFits) > 0 {
 			fitSummary["module_fits"] = moduleFits
 			extraProv["module_fits"] = moduleFits
 		}
-		prov = workbook.MergeFieldProvenance(prov, extraProv)
+		var cleanExtra map[string]any
+		if raw, merr := json.Marshal(extraProv); merr == nil && json.Unmarshal(raw, &cleanExtra) == nil {
+			prov = workbook.MergeFieldProvenance(prov, cleanExtra)
+		} else {
+			prov = workbook.MergeFieldProvenance(prov, extraProv)
+		}
 
 		_, err = tx.Exec(ctx, `
 			UPDATE leads SET score=$1, field_provenance=$2, updated_at=now()

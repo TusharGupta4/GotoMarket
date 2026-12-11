@@ -41,7 +41,12 @@ func EnrichFromWebsites(ctx context.Context, w Web, leads []*Lead, batchSize int
 	}
 	var needs []*Lead
 	for _, l := range leads {
-		if l.HasWebsite() && (!l.HasPhone() || !l.HasEmail()) {
+		if !l.HasWebsite() {
+			continue
+		}
+		p := effectiveLeadProfile(l)
+		active := p != nil && !p.IsLegacyDefault
+		if !l.HasPhone() || !l.HasEmail() || (active && (!strings.Contains(l.FieldProvenance, `"student_strength"`) || !strings.Contains(l.FieldProvenance, `"erp_detection"`))) {
 			needs = append(needs, l)
 		}
 	}
@@ -62,10 +67,13 @@ func EnrichFromWebsites(ctx context.Context, w Web, leads []*Lead, batchSize int
 			l.Website = NormalizeURL(l.Website)
 			site := l.Website
 			idx := k
+			needContacts := !l.HasPhone() || !l.HasEmail()
 			goSafe(&wg, "website scan "+site, func() {
-				res[idx] = leadweb.ScanSite(site, func(page string) (string, bool) {
-					return w.Fetch(ctx, page, 2, 12*time.Second)
-				})
+				if needContacts {
+					res[idx] = leadweb.ScanSite(site, func(page string) (string, bool) {
+						return w.Fetch(ctx, page, 2, 12*time.Second)
+					})
+				}
 				// Homepage HTML for student_strength + ERP fingerprint (no extra paid APIs).
 				if html, ok := w.Fetch(ctx, site, 1, 10*time.Second); ok {
 					homeHTML[idx] = html
