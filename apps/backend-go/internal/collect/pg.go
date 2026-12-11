@@ -14,6 +14,7 @@ import (
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/collectintent"
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/collectledger"
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/db/gen"
+	"github.com/debpalash/OpenGTM/apps/backend-go/internal/entities"
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/tenancy"
 )
 
@@ -320,8 +321,58 @@ func (s PgStore) Upsert(ctx context.Context, l *Lead) error {
 			}
 		}
 		l.ID = int64(id)
+		// Master registry: statutory AISHE/UGC/AICTE/NIRF/NAAC external IDs resolve into
+		// company_entities and persist on record_external_identities (idempotent).
+		if err := ensureStatutoryCompanyEntity(ctx, tx, s.WS, l); err != nil {
+			return err
+		}
 		return nil
 	})
+}
+
+// ensureStatutoryCompanyEntity links leads that carry statutory external_source+external_id
+// onto the canonical company_entities graph without creating parallel registries.
+func ensureStatutoryCompanyEntity(ctx context.Context, tx pgx.Tx, ws string, l *Lead) error {
+	if l == nil || ws == "" {
+		return nil
+	}
+	meta := StatutoryMetaFromLead(l)
+	if meta.ExternalID == "" || !entities.IsStatutoryExternalSource(meta.ExternalSource) {
+		return nil
+	}
+	resolved, _, err := entities.ResolveCompany(ctx, tx, ws, l, l.Source)
+	if err != nil {
+		return fmt.Errorf("collect: resolve statutory company entity: %w", err)
+	}
+	if resolved.ID == "" {
+		return nil
+	}
+	if err := entities.LinkExternalIdentity(ctx, tx, ws, meta.ExternalSource, meta.ExternalID, resolved.ID); err != nil {
+		return fmt.Errorf("collect: link statutory external identity: %w", err)
+	}
+	// Preserve multi-source provenance pointers on the lead without wiping prior keys.
+	setLeadFieldProvenance(l, map[string]any{
+		"company_entity_id": resolved.ID,
+		"external_id":       meta.ExternalID,
+		"external_source":   meta.ExternalSource,
+	})
+	if meta.RawSourceName != "" {
+		setLeadFieldProvenance(l, map[string]any{"raw_source_name": meta.RawSourceName})
+	}
+	if meta.InstitutionType != "" {
+		setLeadFieldProvenance(l, map[string]any{"institution_type": meta.InstitutionType})
+	}
+	if meta.ParentUniversity != "" {
+		setLeadFieldProvenance(l, map[string]any{"parent_university": meta.ParentUniversity})
+	}
+	// Persist merged provenance back onto the lead row when entity linkage succeeded.
+	if l.FieldProvenance != "" {
+		if _, err := tx.Exec(ctx, `UPDATE leads SET field_provenance = $1 WHERE id = $2 AND workspace_id = current_setting('app.workspace_id', true)`,
+			l.FieldProvenance, l.ID); err != nil {
+			return fmt.Errorf("collect: stamp company_entity_id provenance: %w", err)
+		}
+	}
+	return nil
 }
 
 // mergeProvenancePreservingExisting merges incoming contact_provenance and any missing

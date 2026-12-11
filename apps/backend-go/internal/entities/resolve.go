@@ -143,6 +143,20 @@ func ResolveCompany(ctx context.Context, tx pgx.Tx, ws string, lead Getter, sour
 	q := gen.New(tx)
 	domain := IdentityDomain(strField(lead, "website"))
 
+	// Exact statutory external identity wins over fuzzy name/domain matching.
+	if extSrc, extID := StatutoryExternalFromLead(lead); extSrc != "" && extID != "" {
+		if owner, err := LookupExternalIdentity(ctx, tx, ws, extSrc, extID); err != nil {
+			return Resolved{}, false, err
+		} else if owner != "" {
+			if r, ok, err := observeIfPresent(ctx, q, ws, owner, lead, source); err != nil || ok {
+				if ok {
+					_ = LinkExternalIdentity(ctx, tx, ws, extSrc, extID, owner)
+				}
+				return r, false, err
+			}
+		}
+	}
+
 	if domain != "" {
 		owner, err := identifierOwner(ctx, q, ws, domain)
 		if err != nil {
@@ -150,6 +164,9 @@ func ResolveCompany(ctx context.Context, tx pgx.Tx, ws string, lead Getter, sour
 		}
 		if owner != "" {
 			if r, ok, err := observeIfPresent(ctx, q, ws, owner, lead, source); err != nil || ok {
+				if ok {
+					linkStatutoryExternal(ctx, tx, ws, lead, owner)
+				}
 				return r, false, err
 			}
 		}
@@ -158,6 +175,7 @@ func ResolveCompany(ctx context.Context, tx pgx.Tx, ws string, lead Getter, sour
 	keys := blockingKeys(lead)
 	probe := Lead{Company: strField(lead, "company"), Website: domain, Phone: strField(lead, "phone"),
 		Email: strField(lead, "email"), City: strField(lead, "city")}
+	parentUni := parentUniversityFromLead(lead)
 	var best *state
 	bestScore := 0.0
 	if len(keys) > 0 {
@@ -174,6 +192,10 @@ func ResolveCompany(ctx context.Context, tx pgx.Tx, ws string, lead Getter, sour
 				return Resolved{}, false, err
 			}
 			ent := fromRow(row)
+			// Do not auto-merge affiliated/constituent colleges into a distinct parent university.
+			if SkipAffiliateParentMatch(probe.Company, ent.lead().Company, parentUni) {
+				continue
+			}
 			if s := CompareLeads(probe, ent.lead()); s > bestScore {
 				best, bestScore = ent, s
 			}
@@ -187,6 +209,9 @@ func ResolveCompany(ctx context.Context, tx pgx.Tx, ws string, lead Getter, sour
 			}
 		}
 		r, err := recordObservation(ctx, q, ws, best.ID, lead, source)
+		if err == nil {
+			linkStatutoryExternal(ctx, tx, ws, lead, best.ID)
+		}
 		return r, false, err
 	}
 
@@ -203,8 +228,12 @@ func ResolveCompany(ctx context.Context, tx pgx.Tx, ws string, lead Getter, sour
 			return Resolved{}, false, errors.New("entities: domain identifier vanished after a conflict")
 		}
 		r, err := recordObservation(ctx, q, ws, owner, lead, source)
+		if err == nil {
+			linkStatutoryExternal(ctx, tx, ws, lead, owner)
+		}
 		return r, false, err
 	}
+	linkStatutoryExternal(ctx, tx, ws, lead, created.ID)
 	if best != nil && bestScore >= GreyBand && bestScore < MatchThreshold {
 		cand := NewOMap()
 		cand.Set("new_entity_id", created.ID)
@@ -221,6 +250,14 @@ func ResolveCompany(ctx context.Context, tx pgx.Tx, ws string, lead Getter, sour
 		}
 	}
 	return Resolved{ID: created.ID, CorroborationCount: *created.Corroboration}, true, nil
+}
+
+func linkStatutoryExternal(ctx context.Context, tx pgx.Tx, ws string, lead Getter, entityID string) {
+	src, id := StatutoryExternalFromLead(lead)
+	if src == "" || id == "" || entityID == "" {
+		return
+	}
+	_ = LinkExternalIdentity(ctx, tx, ws, src, id, entityID)
 }
 
 func identifierOwner(ctx context.Context, q *gen.Queries, ws, domain string) (string, error) {

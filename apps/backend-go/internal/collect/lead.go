@@ -146,6 +146,36 @@ func (l *Lead) Get(key string) (any, bool) {
 	if key == "search_profile" && l.SearchProfile != nil {
 		return l.SearchProfile, true
 	}
+	switch key {
+	case "external_id", "external_source", "institution_type", "parent_university", "district", "raw_source_name":
+		meta := StatutoryMetaFromLead(l)
+		switch key {
+		case "external_id":
+			if meta.ExternalID != "" {
+				return meta.ExternalID, true
+			}
+		case "external_source":
+			if meta.ExternalSource != "" {
+				return meta.ExternalSource, true
+			}
+		case "institution_type":
+			if meta.InstitutionType != "" {
+				return meta.InstitutionType, true
+			}
+		case "parent_university":
+			if meta.ParentUniversity != "" {
+				return meta.ParentUniversity, true
+			}
+		case "district":
+			if meta.District != "" {
+				return meta.District, true
+			}
+		case "raw_source_name":
+			if meta.RawSourceName != "" {
+				return meta.RawSourceName, true
+			}
+		}
+	}
 	v, ok := l.Map()[key]
 	return v, ok
 }
