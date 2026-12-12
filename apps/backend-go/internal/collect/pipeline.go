@@ -576,7 +576,10 @@ func (j *job) run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if scored, err = j.enrichStage(ctx, scored); err != nil {
+	enrichCtx, enrichCancel := context.WithTimeout(ctx, 10*time.Minute)
+	scored, err = j.enrichStage(enrichCtx, scored)
+	enrichCancel()
+	if err != nil {
 		return err
 	}
 	if scored, err = j.postEnrichGeoStage(ctx, scored); err != nil {
@@ -1529,10 +1532,21 @@ func (j *job) verifyAndEnrichProfileWebsites(ctx context.Context, scored []*Lead
 		for _, l := range batch {
 			lead := l
 			goSafe(&wg, "profile website verify "+lead.Website, func() {
-				j.verifySingleProfileWebsite(ctx, lead)
+				leadCtx, lcancel := context.WithTimeout(ctx, 60*time.Second)
+				defer lcancel()
+				j.verifySingleProfileWebsite(leadCtx, lead)
 			}, func(error) {})
 		}
-		wg.Wait()
+		batchDone := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(batchDone)
+		}()
+		select {
+		case <-batchDone:
+		case <-time.After(65 * time.Second):
+		case <-ctx.Done():
+		}
 		if ctx.Err() == nil {
 			completed := min(i+len(batch), len(withSite))
 			batchNum := i/batchSize + 1
