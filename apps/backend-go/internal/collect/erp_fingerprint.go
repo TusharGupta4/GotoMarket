@@ -1,6 +1,7 @@
 package collect
 
 import (
+	"context"
 	"net/url"
 	"strings"
 	"time"
@@ -28,6 +29,7 @@ type ERPDetection struct {
 	Vendor             string   `json:"vendor,omitempty"`
 	ERPVendor          string   `json:"erp_vendor,omitempty"`
 	LMSVendor          string   `json:"lms_vendor,omitempty"`
+	DetectionMethod    string   `json:"detection_method,omitempty"` // cname | portal_html | homepage_html
 	PortalURLs         []string `json:"portal_urls,omitempty"`
 	FacilitiesDetected []string `json:"facilities_detected,omitempty"`
 	EvidenceURLs       []string `json:"evidence_urls,omitempty"`
@@ -63,6 +65,8 @@ var higherEdVendors = []struct {
 	{"Fedena", vendorKindERP, []string{"fedena"}, []string{"ERP"}},
 	{"Edumerge", vendorKindERP, []string{"edumerge"}, []string{"ERP"}},
 	{"Juno Campus", vendorKindERP, []string{"juno campus", "junocampus"}, []string{"ERP"}},
+	{"Linways", vendorKindERP, []string{"linways", "powered by linways"}, []string{"ERP"}},
+	{"Entab", vendorKindERP, []string{"entab", "schoolpad", "powered by entab"}, []string{"ERP"}},
 	{"Moodle", vendorKindLMS, []string{"moodle"}, nil},
 	{"Canvas", vendorKindLMS, []string{"instructure", "canvas lms", "canvas.instructure"}, nil},
 	{"Google Classroom", vendorKindLMS, []string{"google classroom", "classroom.google"}, nil},
@@ -72,7 +76,7 @@ var higherEdVendors = []struct {
 }
 
 var portalHostPrefixes = []string{
-	"erp.", "studentportal.", "student.", "lms.", "moodle.",
+	"erp.", "studentportal.", "students.", "student.", "lms.", "moodle.",
 	"exams.", "onlineexam.", "exam.", "results.", "coe.", "examination.",
 }
 
@@ -182,13 +186,15 @@ func applyVendorNeedles(low, pageURL string, det *ERPDetection, avail ModuleAvai
 		if ev != "" {
 			det.EvidenceURLs = appendUniqueStr(det.EvidenceURLs, ev)
 		}
+		method := DetectionMethodHomepageHTML
 		switch v.Kind {
 		case vendorKindERP:
 			if det.ERPVendor == "" {
 				det.ERPVendor = v.Name
-			}
-			if det.Vendor == "" {
 				det.Vendor = v.Name
+				if det.DetectionMethod == "" {
+					det.DetectionMethod = method
+				}
 			}
 			for _, mod := range v.Modules {
 				markModuleAvailable(avail, mod, ev)
@@ -196,6 +202,9 @@ func applyVendorNeedles(low, pageURL string, det *ERPDetection, avail ModuleAvai
 		case vendorKindLMS:
 			if det.LMSVendor == "" {
 				det.LMSVendor = v.Name
+				if det.DetectionMethod == "" {
+					det.DetectionMethod = method
+				}
 			}
 			// Never promote LMS into Vendor/ERPVendor.
 		default:
@@ -312,50 +321,60 @@ func ApplyHigherEdFingerprintFromHTML(l *Lead, html, pageURL string) {
 }
 
 // ApplyHigherEdFingerprint is the full HEI fingerprint path: homepage + optional
-// /about pages for student strength + top portal_urls for vendor ("Powered by …").
+// /about + NIRF/NAAC docs + portal CNAME/login fingerprinting.
+// Extra NIRF + portal work is capped by heiExtraBudget (20s) per lead.
 func ApplyHigherEdFingerprint(l *Lead, html, pageURL string, fetch PageFetcher) {
 	if l == nil {
 		return
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), heiExtraBudget)
+	defer cancel()
+
 	hrefs := leadweb.Links(html, pageURL)
 	det, avail := FingerprintHigherEdTech(html, pageURL, hrefs)
+	if det.ERPVendor != "" || det.LMSVendor != "" {
+		if det.DetectionMethod == "" {
+			det.DetectionMethod = DetectionMethodHomepageHTML
+		}
+	}
 	strengthBlob := html
 
 	if fetch != nil {
 		base := strings.TrimRight(NormalizeURL(pageURL), "/")
 		for _, path := range heiAboutPaths {
+			if ctx.Err() != nil {
+				break
+			}
 			aboutURL := base + path
 			aboutHTML, ok := fetch(aboutURL)
 			if !ok || strings.TrimSpace(aboutHTML) == "" {
 				continue
 			}
 			strengthBlob += "\n" + aboutHTML
-			// Also harvest any portal links advertised on about pages.
 			more := leadweb.Links(aboutHTML, aboutURL)
 			hrefs = append(hrefs, more...)
 		}
-		// Re-run portal detection with expanded hrefs before vendor crawl.
 		det2, avail2 := FingerprintHigherEdTech(html, pageURL, hrefs)
 		det = mergeERPDetection(det, det2)
 		avail = mergeModuleAvailability(avail, avail2)
 
-		// Vendor names usually appear on portal login pages, not the homepage.
+		// B2: DNS CNAME fingerprinting on portal hosts (fast, 2s each, skipped if private).
+		FingerprintPortalCNAMEs(ctx, &det)
+
+		// B2: portal login HTML / script / asset fingerprinting (top 2–3 portals).
 		for i, pu := range det.PortalURLs {
-			if i >= 2 {
+			if i >= 3 || ctx.Err() != nil {
 				break
 			}
 			portalHTML, ok := fetch(pu)
 			if !ok || strings.TrimSpace(portalHTML) == "" {
 				continue
 			}
-			low := strings.ToLower(portalHTML)
-			beforeERP, beforeLMS := det.ERPVendor, det.LMSVendor
-			applyVendorNeedles(low, pu, &det, avail)
-			if (det.ERPVendor != "" && det.ERPVendor != beforeERP) ||
-				(det.LMSVendor != "" && det.LMSVendor != beforeLMS) {
-				det.EvidenceURLs = appendUniqueStr(det.EvidenceURLs, pu)
-			}
+			FingerprintPortalLoginHTML(portalHTML, pu, &det, avail)
 		}
+
+		// B1: NIRF / NAAC PDF & page student strength (within remaining budget).
+		enrichStudentStrengthFromNIRF(ctx, l, html+"\n"+strengthBlob, pageURL, fetch)
 	}
 
 	StampERPDetection(l, det, avail)
@@ -376,6 +395,9 @@ func mergeERPDetection(a, b ERPDetection) ERPDetection {
 	}
 	if out.Vendor == "" {
 		out.Vendor = b.Vendor
+	}
+	if out.DetectionMethod == "" {
+		out.DetectionMethod = b.DetectionMethod
 	}
 	// Prefer ERP as Vendor when present.
 	if out.ERPVendor != "" {
