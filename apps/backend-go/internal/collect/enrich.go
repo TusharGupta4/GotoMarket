@@ -106,10 +106,21 @@ func EnrichFromWebsites(ctx context.Context, w Web, leads []*Lead, batchSize int
 				l.Description = r.Description
 			}
 			if p := effectiveLeadProfile(l); p != nil && !p.IsLegacyDefault {
-				if html := homeHTML[k]; html != "" {
-					ApplyHigherEdFingerprintFromHTML(l, html, l.Website)
+				site := l.Website
+				fetch := PageFetcher(func(u string) (string, bool) {
+					return w.Fetch(ctx, u, 1, 8*time.Second)
+				})
+				blob := homeHTML[k]
+				if r.ExtraText != "" {
+					if blob != "" {
+						blob += "\n"
+					}
+					blob += r.ExtraText
+				}
+				if strings.TrimSpace(blob) != "" {
+					ApplyHigherEdFingerprint(l, blob, site, fetch)
 				} else if r.Description != "" {
-					ApplyStudentStrengthFromText(l, r.Description, l.Website, "official_website", false)
+					ApplyStudentStrengthFromText(l, r.Description, site, "official_website", false)
 				}
 			}
 		}

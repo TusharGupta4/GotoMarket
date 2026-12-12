@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/leadweb"
+	"github.com/debpalash/OpenGTM/apps/backend-go/internal/searchprofile"
 )
 
 // Institution lifecycle stamps in field_provenance["institution_status"].
@@ -142,6 +143,7 @@ func StampInstitutionStatus(l *Lead) {
 		return
 	}
 	setLeadFieldProvenance(l, map[string]any{"institution_status": DeriveInstitutionStatus(l)})
+	StampCollectPriorityFit(l)
 }
 
 // hardEntityRejectReason is true for ValidateEntity failures that must never be retained
@@ -179,6 +181,9 @@ func retainGenuineInstitutionAtGate(l *Lead) bool {
 	if isListicleOrgTitle(l.Company) && !hasOrgIdentity(l) {
 		return false
 	}
+	if isForeignUSEduLeak(l) {
+		return false
+	}
 	prov := parseFieldProvenance(l.FieldProvenance)
 	if class, _ := prov["org_class"].(string); class != "" {
 		low := strings.ToLower(class)
@@ -212,6 +217,9 @@ func retainHEIAtSoftReject(l *Lead) bool {
 	if coachingOrListingReason(l.Company) != "" || isListicleOrgTitle(l.Company) {
 		return false
 	}
+	if isForeignUSEduLeak(l) {
+		return false
+	}
 	prov := parseFieldProvenance(l.FieldProvenance)
 	if class, _ := prov["org_class"].(string); class != "" {
 		low := strings.ToLower(class)
@@ -228,6 +236,82 @@ func retainHEIAtSoftReject(l *Lead) bool {
 		return true
 	}
 	return hasStatutoryIdentity(l)
+}
+
+// isForeignUSEduLeak blocks bare US-style .edu domains without Indian city/state/
+// +91 phone evidence (e.g. nwhealth.edu, ljic.edu retained in India Combined runs).
+// Indian institutions on .edu with Mumbai/Delhi/etc. city or Indian phone still pass
+// (e.g. nmims.edu).
+func isForeignUSEduLeak(l *Lead) bool {
+	if l == nil {
+		return false
+	}
+	host := strings.ToLower(DomainFromURL(l.Website))
+	if host == "" {
+		return false
+	}
+	// Indian academic suffixes are never treated as US leakage.
+	for _, suf := range []string{".edu.in", ".ac.in", ".res.in", ".ernet.in", ".gov.in"} {
+		if strings.HasSuffix(host, suf) {
+			return false
+		}
+	}
+	if !strings.HasSuffix(host, ".edu") {
+		return false
+	}
+	if hasStrongIndiaEvidenceForEdu(l) {
+		return false
+	}
+	return true
+}
+
+// hasStrongIndiaEvidenceForEdu requires city/state/.in domain/email or explicit +91 /
+// Indian toll-free — not a bare 10-digit phone (US NANP like 9528884777 looks like
+// an Indian mobile and must not alone clear a US .edu leak).
+func hasStrongIndiaEvidenceForEdu(l *Lead) bool {
+	if l == nil {
+		return false
+	}
+	cityLow := strings.ToLower(strings.TrimSpace(l.City))
+	stateLow := strings.ToLower(strings.TrimSpace(l.State))
+	if cityLow == "india" || inList(indianCities, cityLow) || inList(indianCities, stateLow) {
+		return true
+	}
+	if searchprofile.CanonicalIndianState(l.State) != "" || searchprofile.IndianStateForCity(l.City) != "" {
+		return true
+	}
+	phone := strings.TrimSpace(l.Phone)
+	if phone != "" {
+		digits := onlyDigits(phone)
+		if strings.HasPrefix(phone, "+91") || (strings.HasPrefix(digits, "91") && len(digits) >= 12) {
+			return true
+		}
+		if strings.HasPrefix(digits, "1800") || strings.HasPrefix(digits, "1860") {
+			return true
+		}
+	}
+	host := strings.ToLower(DomainFromURL(l.Website))
+	if strings.HasSuffix(host, ".in") {
+		return true
+	}
+	email := strings.ToLower(strings.TrimSpace(l.Email))
+	if at := strings.LastIndexByte(email, '@'); at > 0 {
+		dom := email[at+1:]
+		if strings.HasSuffix(dom, ".in") || strings.HasSuffix(dom, ".ac.in") || strings.HasSuffix(dom, ".edu.in") {
+			return true
+		}
+	}
+	// Company name strongly India-anchored (e.g. "… Jaipur", "… of India").
+	name := strings.ToLower(strings.TrimSpace(l.Company))
+	if strings.Contains(name, " india") || strings.HasSuffix(name, "india") {
+		return true
+	}
+	for _, c := range indianCities {
+		if len(c) >= 4 && strings.Contains(name, c) {
+			return true
+		}
+	}
+	return false
 }
 
 func hasStatutoryIdentity(l *Lead) bool {
@@ -254,4 +338,14 @@ func leadwebEduEntityOK(l *Lead) (bool, string) {
 		return false, ""
 	}
 	return leadweb.EduEntityVerdict(l.Company, l.Website, l.Description)
+}
+
+func onlyDigits(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r >= '0' && r <= '9' {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }

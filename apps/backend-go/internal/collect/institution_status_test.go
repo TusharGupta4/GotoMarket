@@ -61,7 +61,7 @@ func TestValidateLeadKeepsIndianMobile(t *testing.T) {
 }
 
 func TestRetainGenuineInstitutionAtGate(t *testing.T) {
-	l := &Lead{Company: "NMIMS", Website: "https://nmims.edu", FieldProvenance: `{"org_class":"educational_institution"}`}
+	l := &Lead{Company: "NMIMS", Website: "https://nmims.edu", City: "Mumbai", FieldProvenance: `{"org_class":"educational_institution"}`}
 	if !retainGenuineInstitutionAtGate(l) {
 		t.Fatal("genuine edu with website must retain")
 	}

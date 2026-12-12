@@ -122,3 +122,46 @@ func TestApplyHigherEdFingerprintFromHTMLStampsFields(t *testing.T) {
 		t.Fatalf("expected HEI fingerprint stamps, got %s", l.FieldProvenance)
 	}
 }
+
+func TestForeignUSEduLeakBlocked(t *testing.T) {
+	us := &Lead{Company: "Northwestern Health Sciences University", Website: "https://nwhealth.edu", Phone: "9528884777"}
+	if !isForeignUSEduLeak(us) || retainHEIAtSoftReject(us) {
+		t.Fatal("US .edu without India evidence must be blocked")
+	}
+	lj := &Lead{Company: "La' James International College", Website: "https://ljic.edu"}
+	if retainHEIAtSoftReject(lj) {
+		t.Fatal("ljic.edu must not soft-retain")
+	}
+	nmims := &Lead{Company: "NMIMS Deemed University", Website: "https://www.nmims.edu", City: "Mumbai"}
+	if isForeignUSEduLeak(nmims) || !retainHEIAtSoftReject(nmims) {
+		t.Fatal("Indian HEI on .edu with Mumbai city must retain")
+	}
+}
+
+func TestPortalVendorCrawlFromFetch(t *testing.T) {
+	home := `<html><body><a href="https://erp.sample.ac.in/login">ERP Portal</a></body></html>`
+	portal := `<html><body>Powered by MasterSoft ERP</body></html>`
+	about := `<html><body>Total number of students: 18,500 Academic Year 2024-25</body></html>`
+	l := &Lead{Company: "Sample University", Website: "https://sample.ac.in", Email: "info@sample.ac.in"}
+	fetch := PageFetcher(func(u string) (string, bool) {
+		switch {
+		case strings.Contains(u, "erp.sample"):
+			return portal, true
+		case strings.Contains(u, "/about"):
+			return about, true
+		default:
+			return "", false
+		}
+	})
+	ApplyHigherEdFingerprint(l, home, l.Website, fetch)
+	if !strings.Contains(l.FieldProvenance, "MasterSoft") {
+		t.Fatalf("expected MasterSoft vendor from portal crawl, got %s", l.FieldProvenance)
+	}
+	if !strings.Contains(l.FieldProvenance, "student_strength") {
+		t.Fatalf("expected student_strength from /about, got %s", l.FieldProvenance)
+	}
+	StampInstitutionStatus(l)
+	if !strings.Contains(l.FieldProvenance, `"priority_fit"`) {
+		t.Fatalf("expected collect priority_fit stamp, got %s", l.FieldProvenance)
+	}
+}

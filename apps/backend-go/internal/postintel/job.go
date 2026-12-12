@@ -26,7 +26,8 @@ const (
 	// JobType is the durable queue job type claimed by the Go worker.
 	JobType = "post_collect_intel"
 	// DefaultTopK shortlists the highest-scored leads from a collection job.
-	DefaultTopK = 8
+	// Raised from 8 → 50 so Combined-mode batches (~25–50 stored) get priority_fit.
+	DefaultTopK = 50
 	// JobTimeout is the wall-clock limit for one post-collect intel batch.
 	JobTimeout = 20 * time.Minute
 )

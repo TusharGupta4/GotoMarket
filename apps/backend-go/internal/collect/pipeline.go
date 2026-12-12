@@ -1785,13 +1785,22 @@ func (j *job) verifySingleProfileWebsite(ctx context.Context, l *Lead) {
 	}
 
 	// Profile-active path never calls EnrichFromWebsites — reuse already-fetched
-	// homepage HTML for student_strength / ERP / module / opportunity stamps.
-	if homeOk && strings.TrimSpace(homeHTML) != "" {
-		if tr != nil && !tr.IsLegacyDefault {
-			ApplyHigherEdFingerprintFromHTML(l, homeHTML, site)
+	// homepage HTML (+ ScanSite /about ExtraText) and optionally crawl portal login
+	// pages for vendor "Powered by …" strings.
+	if tr != nil && !tr.IsLegacyDefault {
+		blob := homeHTML
+		if sc.ExtraText != "" {
+			if blob != "" {
+				blob += "\n"
+			}
+			blob += sc.ExtraText
 		}
-	} else if sc.Description != "" {
-		if tr != nil && !tr.IsLegacyDefault {
+		if strings.TrimSpace(blob) != "" || homeOk {
+			fetch := PageFetcher(func(u string) (string, bool) {
+				return j.r.Web.Fetch(ctx, u, 1, 8*time.Second)
+			})
+			ApplyHigherEdFingerprint(l, firstNonEmptyStr(blob, homeHTML), site, fetch)
+		} else if sc.Description != "" {
 			ApplyStudentStrengthFromText(l, sc.Description, site, "official_website", false)
 		}
 	}

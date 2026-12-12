@@ -270,6 +270,9 @@ type SiteContacts struct {
 	EmailProvenance []ContactEvidence `json:"email_provenance,omitempty"`
 	Social          SocialLinks       `json:"social"`
 	Description     string            `json:"description"`
+	// ExtraText concatenates plain text from non-home pages (/about, /contact)
+	// for student-strength / intel extractors without a second crawl.
+	ExtraText string `json:"extra_text,omitempty"`
 }
 
 // sitePhones is website_scraper._extract_phones.
@@ -395,6 +398,11 @@ func ScanSite(siteURL string, fetch func(pageURL string) (html string, ok bool))
 					res.Description = truncRunes(c, 300)
 				}
 			}
+		} else if plain = pyStrip(plain); plain != "" {
+			if res.ExtraText != "" {
+				res.ExtraText += "\n"
+			}
+			res.ExtraText += truncRunes(plain, 6000)
 		}
 	}
 	res.Phones = head(uniq(res.Phones), 5)

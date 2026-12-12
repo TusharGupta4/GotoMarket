@@ -11,9 +11,9 @@ import (
 
 // Higher-ed module availability states (exactly three).
 const (
-	ModuleAvailAvailable       = "available"
-	ModuleAvailNotFoundPublic  = "not_found_publicly"
-	ModuleAvailUnknown         = "unknown"
+	ModuleAvailAvailable      = "available"
+	ModuleAvailNotFoundPublic = "not_found_publicly"
+	ModuleAvailUnknown        = "unknown"
 )
 
 // ERPDetection is stored under field_provenance["erp_detection"].
@@ -33,17 +33,21 @@ type ModuleAvailStatus struct {
 // ModuleAvailability maps DES|QPMS|QBMS|ERP → public status.
 type ModuleAvailability map[string]ModuleAvailStatus
 
+// PageFetcher fetches a single page for deeper HEI fingerprinting (portal login
+// pages, /about). Optional — nil keeps homepage-only behaviour.
+type PageFetcher func(pageURL string) (html string, ok bool)
+
 var higherEdVendors = []struct {
 	Name    string
 	Needles []string
 	Modules []string // which of DES/QPMS/QBMS/ERP this vendor evidences
 }{
 	{"iCloudEMS", []string{"cloudems", "icloudemes", "icloud ems"}, []string{"ERP"}},
-	{"TCS iON", []string{"tcs ion", "tcsion", "ion.tcs"}, []string{"ERP", "DES"}},
-	{"CollPoll", []string{"collpoll"}, []string{"ERP"}},
-	{"Camu", []string{"camu.in", "camudigital", " camu "}, []string{"ERP"}},
-	{"MasterSoft", []string{"mastersoft", "mastersofterp"}, []string{"ERP"}},
-	{"Serosoft", []string{"serosoft", "eduwan"}, []string{"ERP"}},
+	{"TCS iON", []string{"tcs ion", "tcsion", "ion.tcs", "powered by tcs"}, []string{"ERP", "DES"}},
+	{"CollPoll", []string{"collpoll", "powered by collpoll"}, []string{"ERP"}},
+	{"Camu", []string{"camu.in", "camudigital", " camu ", "powered by camu"}, []string{"ERP"}},
+	{"MasterSoft", []string{"mastersoft", "mastersofterp", "powered by mastersoft"}, []string{"ERP"}},
+	{"Serosoft", []string{"serosoft", "eduwan", "powered by serosoft"}, []string{"ERP"}},
 	{"Academia", []string{"academia erp", "academiaerp"}, []string{"ERP"}},
 	{"Fedena", []string{"fedena"}, []string{"ERP"}},
 	{"Edumerge", []string{"edumerge"}, []string{"ERP"}},
@@ -56,6 +60,11 @@ var higherEdVendors = []struct {
 var portalHostPrefixes = []string{
 	"erp.", "studentportal.", "student.", "lms.", "moodle.",
 	"exams.", "onlineexam.", "exam.", "results.", "coe.", "examination.",
+}
+
+var heiAboutPaths = []string{
+	"/about", "/about-us", "/aboutus", "/at-a-glance", "/about-university",
+	"/overview", "/iqac", "/nirf", "/naac", "/mandatory-disclosure",
 }
 
 // FingerprintHigherEdTech detects public ERP/LMS/exam portals from HTML + hrefs.
@@ -118,6 +127,23 @@ func FingerprintHigherEdTech(html, pageURL string, linkHrefs []string) (ERPDetec
 		}
 	}
 
+	applyVendorNeedles(low, pageURL, &det, avail)
+
+	if checked {
+		for k, st := range avail {
+			if st.Status == ModuleAvailUnknown {
+				// Website/portals were inspected; no public evidence for this module.
+				avail[k] = ModuleAvailStatus{Status: ModuleAvailNotFoundPublic}
+			}
+		}
+	}
+	return det, avail
+}
+
+func applyVendorNeedles(low, pageURL string, det *ERPDetection, avail ModuleAvailability) {
+	if det == nil {
+		return
+	}
 	for _, v := range higherEdVendors {
 		hit := false
 		for _, n := range v.Needles {
@@ -144,16 +170,6 @@ func FingerprintHigherEdTech(html, pageURL string, linkHrefs []string) (ERPDetec
 			markModuleAvailable(avail, mod, ev)
 		}
 	}
-
-	if checked {
-		for k, st := range avail {
-			if st.Status == ModuleAvailUnknown {
-				// Website/portals were inspected; no public evidence for this module.
-				avail[k] = ModuleAvailStatus{Status: ModuleAvailNotFoundPublic}
-			}
-		}
-	}
-	return det, avail
 }
 
 func markModuleAvailable(avail ModuleAvailability, mod, evidenceURL string) {
@@ -238,15 +254,100 @@ func mergeTechCSV(existing, add string) string {
 // ApplyHigherEdFingerprintFromHTML runs fingerprint + student strength + opportunity
 // classification on homepage HTML (compliant official-page signals only).
 func ApplyHigherEdFingerprintFromHTML(l *Lead, html, pageURL string) {
+	ApplyHigherEdFingerprint(l, html, pageURL, nil)
+}
+
+// ApplyHigherEdFingerprint is the full HEI fingerprint path: homepage + optional
+// /about pages for student strength + top portal_urls for vendor ("Powered by …").
+func ApplyHigherEdFingerprint(l *Lead, html, pageURL string, fetch PageFetcher) {
 	if l == nil {
 		return
 	}
 	hrefs := leadweb.Links(html, pageURL)
 	det, avail := FingerprintHigherEdTech(html, pageURL, hrefs)
+	strengthBlob := html
+
+	if fetch != nil {
+		base := strings.TrimRight(NormalizeURL(pageURL), "/")
+		for _, path := range heiAboutPaths {
+			aboutURL := base + path
+			aboutHTML, ok := fetch(aboutURL)
+			if !ok || strings.TrimSpace(aboutHTML) == "" {
+				continue
+			}
+			strengthBlob += "\n" + aboutHTML
+			// Also harvest any portal links advertised on about pages.
+			more := leadweb.Links(aboutHTML, aboutURL)
+			hrefs = append(hrefs, more...)
+		}
+		// Re-run portal detection with expanded hrefs before vendor crawl.
+		det2, avail2 := FingerprintHigherEdTech(html, pageURL, hrefs)
+		det = mergeERPDetection(det, det2)
+		avail = mergeModuleAvailability(avail, avail2)
+
+		// Vendor names usually appear on portal login pages, not the homepage.
+		for i, pu := range det.PortalURLs {
+			if i >= 2 {
+				break
+			}
+			portalHTML, ok := fetch(pu)
+			if !ok || strings.TrimSpace(portalHTML) == "" {
+				continue
+			}
+			low := strings.ToLower(portalHTML)
+			before := det.Vendor
+			applyVendorNeedles(low, pu, &det, avail)
+			if det.Vendor != "" && det.Vendor != before {
+				det.EvidenceURLs = appendUniqueStr(det.EvidenceURLs, pu)
+			}
+		}
+	}
+
 	StampERPDetection(l, det, avail)
-	ApplyStudentStrengthFromText(l, html, pageURL, "official_website", true)
-	hits := signalscan.ClassifyOpportunityText(html, pageURL, time.Now().UTC())
+	ApplyStudentStrengthFromText(l, strengthBlob, pageURL, "official_website", true)
+	hits := signalscan.ClassifyOpportunityText(strengthBlob, pageURL, time.Now().UTC())
 	if prov := signalscan.OpportunityHitsToActiveProvenance(hits); len(prov) > 0 {
 		setLeadFieldProvenance(l, map[string]any{"active_opportunities": prov})
 	}
+}
+
+func mergeERPDetection(a, b ERPDetection) ERPDetection {
+	out := a
+	if out.Vendor == "" {
+		out.Vendor = b.Vendor
+	}
+	for _, u := range b.PortalURLs {
+		out.PortalURLs = appendUniqueStr(out.PortalURLs, u)
+	}
+	for _, u := range b.EvidenceURLs {
+		out.EvidenceURLs = appendUniqueStr(out.EvidenceURLs, u)
+	}
+	for _, f := range b.FacilitiesDetected {
+		out.FacilitiesDetected = appendUniqueStr(out.FacilitiesDetected, f)
+	}
+	return out
+}
+
+func mergeModuleAvailability(a, b ModuleAvailability) ModuleAvailability {
+	if a == nil {
+		return b
+	}
+	if b == nil {
+		return a
+	}
+	out := ModuleAvailability{}
+	for k, v := range a {
+		out[k] = v
+	}
+	for k, v := range b {
+		cur := out[k]
+		if cur.Status != ModuleAvailAvailable && v.Status == ModuleAvailAvailable {
+			out[k] = v
+			continue
+		}
+		if cur.Status == ModuleAvailUnknown && v.Status != ModuleAvailUnknown {
+			out[k] = v
+		}
+	}
+	return out
 }

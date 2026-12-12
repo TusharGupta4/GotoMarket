@@ -26,7 +26,9 @@ const (
 )
 
 var (
-	reStudentStrength = regexp.MustCompile(`(?i)(?:student\s*strength|total\s+students|total\s+enrol+ments?|total\s+enrollments?|no\.?\s*of\s+students|number\s+of\s+students|student\s+population)\s*[:\-]?\s*([\d,]+(?:\.\d+)?)\s*(k|thousand|lakh|lac)?`)
+	reStudentStrength = regexp.MustCompile(`(?i)(?:student\s*strength|total\s+(?:number\s+of\s+)?students|total\s+enrol+ments?|total\s+enrollings?|total\s+enrollments?|no\.?\s*of\s+students|number\s+of\s+students|student\s+population|strength\s+of\s+(?:the\s+)?(?:institution|college|university)|enrol+ment\s+of)\s*[:\-]?\s*([\d,]+(?:\.\d+)?)\s*(k|thousand|lakh|lac)?`)
+	reStudentsApprox  = regexp.MustCompile(`(?i)(?:more\s+than|over|nearly|approx(?:imately)?\.?|about)\s+([\d,]+(?:\.\d+)?)\s*(k|thousand|lakh|lac)?\+?\s*students`)
+	reStudentsInline  = regexp.MustCompile(`(?i)\b([\d,]{3,7})\+?\s*(?:students|learners|scholars)\b`)
 	reSanctionedIntake = regexp.MustCompile(`(?i)(?:sanctioned\s+intake|approved\s+intake|annual\s+intake)\s*[:\-]?\s*([\d,]+)`)
 	reAcademicYear     = regexp.MustCompile(`(?i)(?:AY|academic\s+year)\s*[:\-]?\s*((?:20\d{2})\s*[-–/]\s*(?:20\d{2}|\d{2}))`)
 )
@@ -60,7 +62,28 @@ func ExtractStudentStrength(text, sourceURL, sourceHint string) StudentStrength 
 	}
 	if m := reStudentStrength.FindStringSubmatch(text); len(m) > 1 {
 		n, ok := parseStrengthNumber(m[1], m[2])
-		if ok && n > 0 {
+		if ok && n >= 100 { // guard against tiny false positives (years, ranks)
+			out.Value = &n
+			out.Status = StudentStrengthVerified
+			if out.SourceType == "unknown" {
+				out.SourceType = "official_website"
+			}
+			return out
+		}
+	}
+	if m := reStudentsApprox.FindStringSubmatch(text); len(m) > 1 {
+		n, ok := parseStrengthNumber(m[1], m[2])
+		if ok && n >= 500 && n <= 500_000 {
+			out.Value = &n
+			out.Status = StudentStrengthEstimated
+			out.SourceType = "estimated"
+			out.EstimationMethod = "approx_students_phrase"
+			return out
+		}
+	}
+	if m := reStudentsInline.FindStringSubmatch(text); len(m) > 1 {
+		n, ok := parseStrengthNumber(m[1], "")
+		if ok && n >= 500 && n <= 500_000 {
 			out.Value = &n
 			out.Status = StudentStrengthVerified
 			if out.SourceType == "unknown" {
