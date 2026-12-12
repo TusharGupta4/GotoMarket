@@ -567,11 +567,56 @@ func sanitizeContactPersonName(l *Lead) {
 	name = mustRx(`(?i)[\s,;:\-–—]*(?:email|e-mail|phone|mobile|contact|linkedin)\s*$`).Sub(name, "")
 	name = strings.Join(strings.Fields(name), " ")
 	name = strings.Trim(name, " ,;:-–—")
-	if name == "" || strings.EqualFold(name, "email") || strings.HasPrefix(name, "@") {
+	if name == "" || strings.EqualFold(name, "email") || strings.HasPrefix(name, "@") || isBogusContactPersonName(name) {
 		l.ContactPerson = ""
 		return
 	}
 	l.ContactPerson = name
+}
+
+// isBogusContactPersonName filters non-person lowercase phrases or UI/navigation
+// labels accidentally extracted as decision-makers (e.g. "political polarities").
+func isBogusContactPersonName(name string) bool {
+	s := strings.TrimSpace(name)
+	if s == "" {
+		return true
+	}
+	words := strings.Fields(s)
+	if len(words) >= 2 && s == strings.ToLower(s) {
+		return true
+	}
+	low := strings.ToLower(s)
+	for _, bad := range []string{
+		"political polarities", "privacy policy", "terms of use", "cookie policy",
+		"read more", "learn more", "view all", "click here", "contact us", "about us",
+		"admissions open", "apply now", "faculty login", "student login",
+	} {
+		if low == bad || strings.Contains(low, bad) {
+			return true
+		}
+	}
+	return false
+}
+
+// sanitizeInstitutionNamePunctuation strips leading/trailing separator junk
+// (e.g. "::: PATLIPUTRA UNIVERSITY, PATNA", "Aryabhatta Knowledge University, Patna:.")
+// without affecting legacy CleanName behaviour.
+func sanitizeInstitutionNamePunctuation(l *Lead) {
+	if l == nil {
+		return
+	}
+	s := strings.TrimSpace(l.Company)
+	if s == "" {
+		return
+	}
+	s = strings.Trim(s, " :;·•|/–—\t\r\n")
+	s = strings.TrimSuffix(s, ":.")
+	s = strings.TrimSuffix(s, ".:")
+	s = strings.Trim(s, " :;·•|/–—\t\r\n")
+	s = strings.Join(strings.Fields(s), " ")
+	if s != "" {
+		l.Company = s
+	}
 }
 
 // cleanEmailForProfile enforces configurable email hygiene against generic/system addresses,

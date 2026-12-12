@@ -157,6 +157,8 @@ func hardEntityRejectReason(reason string) bool {
 	case strings.HasPrefix(r, "excluded_keyword:"):
 		return true
 	case strings.Contains(r, "job_or_course"), strings.Contains(r, "job_posting"),
+		strings.Contains(r, "job_board"), strings.Contains(r, "excluded_or_platform_domain"),
+		strings.Contains(r, "platform_domain"),
 		strings.Contains(r, "coaching"), strings.Contains(r, "edtech"),
 		strings.Contains(r, "k12"), strings.Contains(r, "k-12"),
 		strings.Contains(r, "directory_or_article"), strings.Contains(r, "directory_or_platform_title"),
@@ -175,7 +177,7 @@ func retainGenuineInstitutionAtGate(l *Lead) bool {
 	if l == nil {
 		return false
 	}
-	if coachingOrListingReason(l.Company) != "" {
+	if coachingOrListingReason(l.Company) != "" || isJobBoardOrPlatformNoise(l) {
 		return false
 	}
 	if isListicleOrgTitle(l.Company) && !hasOrgIdentity(l) {
@@ -214,7 +216,7 @@ func retainHEIAtSoftReject(l *Lead) bool {
 	if l == nil {
 		return false
 	}
-	if coachingOrListingReason(l.Company) != "" || isListicleOrgTitle(l.Company) {
+	if coachingOrListingReason(l.Company) != "" || isListicleOrgTitle(l.Company) || isJobBoardOrPlatformNoise(l) {
 		return false
 	}
 	if isForeignUSEduLeak(l) {
@@ -236,6 +238,47 @@ func retainHEIAtSoftReject(l *Lead) bool {
 		return true
 	}
 	return hasStatutoryIdentity(l)
+}
+
+var jobBoardPlatformHosts = []string{
+	"kaam.com", "naukri.com", "indeed.com", "indeed.co.in", "glassdoor.com", "glassdoor.co.in",
+	"shine.com", "timesjobs.com", "freshersworld.com", "facultyon.com", "foundit.in",
+	"monsterindia.com", "hirist.com", "internshala.com", "apna.co", "workindia.in", "quikr.com",
+}
+
+// isJobBoardOrPlatformNoise returns true for job-board/hiring listings disguised with
+// university/college keywords (e.g. "Deemed University Jobs", "... on Kaam.com").
+func isJobBoardOrPlatformNoise(l *Lead) bool {
+	if l == nil {
+		return false
+	}
+	low := strings.ToLower(strings.TrimSpace(l.Company))
+	for _, suf := range []string{" jobs", " job", " careers", " hiring", " vacancies", " vacancy", " recruitment"} {
+		if strings.HasSuffix(low, suf) {
+			return true
+		}
+	}
+	for _, marker := range []string{
+		"university jobs", "college jobs", "teaching jobs", "faculty jobs",
+		"on kaam.com", "on naukri", "on indeed", "on glassdoor", "on shine",
+		"on timesjobs", "on freshersworld", "on foundit", "on apna", "on quikr",
+	} {
+		if strings.Contains(low, marker) {
+			return true
+		}
+	}
+	for _, rawURL := range []string{l.Website, l.SourceURL} {
+		host := strings.ToLower(DomainFromURL(rawURL))
+		if host == "" {
+			continue
+		}
+		for _, jb := range jobBoardPlatformHosts {
+			if host == jb || strings.HasSuffix(host, "."+jb) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // isForeignUSEduLeak blocks bare US-style .edu domains without Indian city/state/

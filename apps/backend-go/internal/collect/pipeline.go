@@ -653,6 +653,7 @@ func (j *job) run(ctx context.Context) error {
 		if profileActive {
 			tr := effectiveLeadProfile(l)
 			sanitizeLeadAgainstPrompt(l, j.query, tr)
+			sanitizeInstitutionNamePunctuation(l)
 			cleanEmailForProfile(l, tr)
 			sanitizeSecondaryPhones(l)
 			l.Score = leadscore.Score(l, nil)

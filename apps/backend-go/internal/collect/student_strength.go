@@ -197,11 +197,17 @@ func parseNIRFNumberGroup(single, multi *regexp.Regexp, text string) (int, bool)
 
 func extractAcademicYear(text, sourceURL string) string {
 	if ym := reAcademicYear.FindStringSubmatch(text); len(ym) > 1 {
-		return normalizeAcademicYear(ym[1])
+		if norm := normalizeAcademicYear(ym[1]); norm != "" {
+			return norm
+		}
 	}
 	blob := text + " " + sourceURL
-	if ym := reAcademicYearLoose.FindStringSubmatch(blob); len(ym) > 2 {
-		return normalizeAcademicYear(ym[1] + "-" + ym[2])
+	for _, ym := range reAcademicYearLoose.FindAllStringSubmatch(blob, -1) {
+		if len(ym) > 2 {
+			if norm := normalizeAcademicYear(ym[1] + "-" + ym[2]); norm != "" {
+				return norm
+			}
+		}
 	}
 	return ""
 }
@@ -214,16 +220,31 @@ func normalizeAcademicYear(raw string) string {
 	raw = regexp.MustCompile(`\s+`).ReplaceAllString(raw, "")
 	parts := strings.Split(raw, "-")
 	if len(parts) != 2 {
-		return raw
+		return ""
 	}
 	a, b := parts[0], parts[1]
-	if len(b) == 2 && len(a) == 4 {
-		return a + "-" + b
+	if len(a) != 4 {
+		return ""
 	}
-	if len(a) == 4 && len(b) == 4 {
-		return a + "-" + b[2:]
+	if len(b) == 4 {
+		b = b[2:]
 	}
-	return raw
+	if len(b) != 2 {
+		return ""
+	}
+	startYear, errA := strconv.Atoi(a)
+	endTwo, errB := strconv.Atoi(b)
+	if errA != nil || errB != nil {
+		return ""
+	}
+	maxStart := time.Now().Year()
+	if startYear < 2015 || startYear > maxStart {
+		return ""
+	}
+	if endTwo != (startYear%100+1)%100 {
+		return ""
+	}
+	return a + "-" + b
 }
 
 func parseStrengthNumber(raw, suffix string) (int, bool) {

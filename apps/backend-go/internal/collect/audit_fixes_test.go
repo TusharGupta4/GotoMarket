@@ -224,3 +224,54 @@ func TestPortalVendorCrawlFromFetch(t *testing.T) {
 		t.Fatalf("expected collect priority_fit stamp, got %s", l.FieldProvenance)
 	}
 }
+
+func TestJobBoardNoiseNeverSoftRetained(t *testing.T) {
+	cases := []*Lead{
+		{Company: "Deemed University Jobs", Website: "https://deemedjobs.in"},
+		{Company: "College Teaching Jobs", Website: "https://teachingjobs.in"},
+		{Company: "Vels University Jobs", Website: "https://velsuniv.ac.in/careers"},
+		{Company: "M.S. University Faculty of Commerce · Vadodara · on Kaam.com", Website: "https://kaam.com/msu"},
+	}
+	for _, c := range cases {
+		if retainHEIAtSoftReject(c) || retainGenuineInstitutionAtGate(c) {
+			t.Fatalf("job-board noise %q must not be retained", c.Company)
+		}
+	}
+	if !hardEntityRejectReason("excluded_or_platform_domain") {
+		t.Fatal("excluded_or_platform_domain must be a hard reject reason")
+	}
+}
+
+func TestBogusDMAndPunctuationAndAcademicYearHygiene(t *testing.T) {
+	l := &Lead{
+		Company:       "::: PATLIPUTRA UNIVERSITY, PATNA",
+		ContactPerson: "political polarities",
+	}
+	sanitizeContactPersonName(l)
+	sanitizeInstitutionNamePunctuation(l)
+	if l.ContactPerson != "" {
+		t.Fatalf("expected bogus DM cleared, got %q", l.ContactPerson)
+	}
+	if l.Company != "PATLIPUTRA UNIVERSITY, PATNA" {
+		t.Fatalf("expected cleaned company, got %q", l.Company)
+	}
+
+	l2 := &Lead{Company: "Aryabhatta Knowledge University, Patna:."}
+	sanitizeInstitutionNamePunctuation(l2)
+	if l2.Company != "Aryabhatta Knowledge University, Patna" {
+		t.Fatalf("expected trailing :. stripped, got %q", l2.Company)
+	}
+
+	if got := normalizeAcademicYear("2026-08"); got != "" {
+		t.Fatalf("date 2026-08 must not parse as academic year, got %q", got)
+	}
+	if got := normalizeAcademicYear("2000-01"); got != "" {
+		t.Fatalf("old year 2000-01 must not parse as academic year, got %q", got)
+	}
+	if got := normalizeAcademicYear("2027-28"); got != "" {
+		t.Fatalf("future year 2027-28 must not parse as academic year, got %q", got)
+	}
+	if got := extractAcademicYear("Report dated 2026-08-12 for 2024-25 intake", ""); got != "2024-25" {
+		t.Fatalf("expected 2024-25 after skipping 2026-08, got %q", got)
+	}
+}
