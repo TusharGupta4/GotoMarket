@@ -439,6 +439,11 @@ func ValidateLead(l *Lead) (bool, string) {
 		if hasAssetExt(l.Email) {
 			l.Email, l.EmailConfidence, l.EmailProvider = "", "", ""
 		}
+		// Only apply plausibility when the value looks like an address (contains @).
+		// Legacy vectors may carry non-email tokens that cleaning leaves untouched.
+		if l.Email != "" && strings.Contains(l.Email, "@") && !leadweb.IsPlausibleEmail(l.Email) {
+			l.Email, l.EmailConfidence, l.EmailProvider = "", "", ""
+		}
 		if profileActive && l.Email != "" {
 			cleanEmailForProfile(l, p)
 		} else if l.Email != "" && l.Website != "" {
@@ -448,6 +453,8 @@ func ValidateLead(l *Lead) (bool, string) {
 			}
 		}
 	}
+	sanitizeSecondaryEmails(l)
+	sanitizeContactPersonName(l)
 	cleanPhone(l, true)
 	cleanWebsite(l)
 	if profileActive && l.Website != "" {
@@ -474,6 +481,47 @@ func ValidateLead(l *Lead) (bool, string) {
 		StampInstitutionStatus(l)
 	}
 	return true, ""
+}
+
+// sanitizeSecondaryEmails drops npm/CSS/JS version strings and other non-plausible
+// addresses from SecondaryEmails (e.g. jquery-validation@1.22, bootstrap-icons@1.11).
+func sanitizeSecondaryEmails(l *Lead) {
+	if l == nil || strings.TrimSpace(l.SecondaryEmails) == "" {
+		return
+	}
+	var keep []string
+	for _, raw := range splitCSVTrim(l.SecondaryEmails) {
+		e := strings.TrimSpace(raw)
+		if e == "" || !leadweb.IsPlausibleEmail(e) || leadweb.IsGenericSystemEmail(e) {
+			continue
+		}
+		keep = append(keep, e)
+	}
+	l.SecondaryEmails = strings.Join(keep, ", ")
+}
+
+// sanitizeContactPersonName strips trailing label noise ("Email") and Twitter/X
+// handles like (@MAHE_Manipal) from contact_person fields.
+func sanitizeContactPersonName(l *Lead) {
+	if l == nil {
+		return
+	}
+	name := strings.TrimSpace(l.ContactPerson)
+	if name == "" {
+		return
+	}
+	// Drop parenthetical Twitter/X handles and bare @handles.
+	name = mustRx(`(?i)\(\s*@[A-Za-z0-9_\.]+\s*\)`).Sub(name, " ")
+	name = mustRx(`(?i)(?:^|[\s,;])@[A-Za-z0-9_\.]+`).Sub(name, " ")
+	// Trailing field labels accidentally concatenated from page text.
+	name = mustRx(`(?i)[\s,;:\-–—]*(?:email|e-mail|phone|mobile|contact|linkedin)\s*$`).Sub(name, "")
+	name = strings.Join(strings.Fields(name), " ")
+	name = strings.Trim(name, " ,;:-–—")
+	if name == "" || strings.EqualFold(name, "email") || strings.HasPrefix(name, "@") {
+		l.ContactPerson = ""
+		return
+	}
+	l.ContactPerson = name
 }
 
 // cleanEmailForProfile enforces configurable email hygiene against generic/system addresses,

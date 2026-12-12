@@ -710,6 +710,9 @@ func FindEmailViaSearch(ctx context.Context, w Web, company, city, domain string
 			}
 		}
 		for _, e := range emails {
+			if !leadweb.IsPlausibleEmail(e) {
+				continue
+			}
 			if low := pyLower(e); !anyIn(low, []string{"example", "domain", "email.com"}) &&
 				!leadweb.IsPlatformOrDirectoryDomain(emailDomain(e)) && !leadweb.IsGenericSystemEmail(e) {
 				return e

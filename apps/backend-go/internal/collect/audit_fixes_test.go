@@ -1,0 +1,124 @@
+package collect
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/debpalash/OpenGTM/apps/backend-go/internal/leadweb"
+	"github.com/debpalash/OpenGTM/apps/backend-go/internal/searchprofile"
+)
+
+func TestHardEntityRejectReason(t *testing.T) {
+	if !hardEntityRejectReason("job_or_course_title") {
+		t.Fatal("job boards must stay hard-rejected")
+	}
+	if !hardEntityRejectReason("coaching_or_edtech") {
+		t.Fatal("coaching must stay hard-rejected")
+	}
+	if hardEntityRejectReason("website_not_educational") {
+		t.Fatal("website_not_educational is soft — retainable")
+	}
+}
+
+func TestRetainGenuineDespiteQualificationRejected(t *testing.T) {
+	l := &Lead{
+		Company:         "Malla Reddy Deemed University",
+		Website:         "https://mrdu.edu.in",
+		FieldProvenance: `{"qualification_state":"rejected","org_class":"educational_institution"}`,
+	}
+	if !retainGenuineInstitutionAtGate(l) {
+		t.Fatal("genuine deemed university must retain even when qualification_state=rejected")
+	}
+}
+
+func TestRetainGenuineWebsiteMismatchDirectoryOnly(t *testing.T) {
+	l := &Lead{
+		Company:         "Alliance University Bangalore",
+		SourceURL:       "https://www.justdial.com/Bangalore/Alliance-University",
+		Website:         "",
+		FieldProvenance: `{"website_mismatch":true,"website_verify_reason":"excluded_or_platform_domain"}`,
+	}
+	if !retainHEIAtSoftReject(l) {
+		t.Fatal("directory-sourced university with HEI name must retain at soft reject")
+	}
+	jobNoise := &Lead{
+		Company:   "Jobs.Example",
+		Website:   "https://jobs.example",
+		SourceURL: "https://jobs.example/careers",
+	}
+	if retainHEIAtSoftReject(jobNoise) {
+		t.Fatal("job-board noise must not soft-retain merely because it has a website")
+	}
+}
+
+func TestSanitizeSecondaryEmailsDropsPackageVersions(t *testing.T) {
+	l := &Lead{
+		SecondaryEmails: "admissions@bennett.edu.in, jquery-validation@1.22, bootstrap-icons@1.11, info@bennett.edu.in",
+	}
+	sanitizeSecondaryEmails(l)
+	if strings.Contains(l.SecondaryEmails, "jquery") || strings.Contains(l.SecondaryEmails, "bootstrap") {
+		t.Fatalf("package versions must be stripped, got %q", l.SecondaryEmails)
+	}
+	if !strings.Contains(l.SecondaryEmails, "admissions@bennett.edu.in") {
+		t.Fatalf("real emails must remain, got %q", l.SecondaryEmails)
+	}
+}
+
+func TestSanitizeContactPersonName(t *testing.T) {
+	l := &Lead{ContactPerson: "Prof. Debasis Das Email"}
+	sanitizeContactPersonName(l)
+	if strings.Contains(strings.ToLower(l.ContactPerson), "email") {
+		t.Fatalf("trailing Email label must be stripped, got %q", l.ContactPerson)
+	}
+	if !strings.Contains(l.ContactPerson, "Debasis") {
+		t.Fatalf("person name must remain, got %q", l.ContactPerson)
+	}
+
+	tw := &Lead{ContactPerson: "Campus Office (@MAHE_Manipal)"}
+	sanitizeContactPersonName(tw)
+	if strings.Contains(tw.ContactPerson, "@") || strings.Contains(tw.ContactPerson, "MAHE_Manipal") {
+		t.Fatalf("twitter handle must be stripped, got %q", tw.ContactPerson)
+	}
+}
+
+func TestCleanEmailForProfileRejectsNumericTLD(t *testing.T) {
+	p := &searchprofile.SearchProfile{IsLegacyDefault: false}
+	if searchprofile.CleanEmailForProfile("jquery-validation@1.22", "https://bennett.edu.in", true, p) {
+		t.Fatal("npm version string must be rejected even when officialVerified")
+	}
+	if !searchprofile.CleanEmailForProfile("admissions@bennett.edu.in", "https://bennett.edu.in", true, p) {
+		t.Fatal("institutional email must pass")
+	}
+}
+
+func TestShouldNeedsReviewWebsiteNotEducational(t *testing.T) {
+	prof := &searchprofile.SearchProfile{
+		IsLegacyDefault:  false,
+		TargetEntityKind: searchprofile.EntityEducationalInstitution,
+	}
+	l := &Lead{Company: "Aliah University", City: "Kolkata", Website: "https://www.aliah.ac.in"}
+	id := leadweb.PageIdentity{
+		Title:       "Aliah University",
+		Description: "Aliah University Kolkata admissions",
+		H1:          "Aliah University",
+	}
+	if !shouldNeedsReviewWebsite(l, l.Website, id, "website_not_educational", prof) {
+		t.Fatal("website_not_educational on official .ac.in HEI must route to needs_review")
+	}
+}
+
+func TestApplyHigherEdFingerprintFromHTMLStampsFields(t *testing.T) {
+	html := `<html><body>
+		<h1>Sample State University</h1>
+		<p>Student strength of 12500 students enrolled for academic year 2024-25.</p>
+		<p>Expression of Interest (EOI) for University ERP implementation.</p>
+		<a href="/icloudems-login">iCloudEMS Portal</a>
+	</body></html>`
+	l := &Lead{Company: "Sample State University", Website: "https://sample.ac.in"}
+	ApplyHigherEdFingerprintFromHTML(l, html, l.Website)
+	if !strings.Contains(l.FieldProvenance, "student_strength") &&
+		!strings.Contains(l.FieldProvenance, "erp_detection") &&
+		!strings.Contains(l.FieldProvenance, "active_opportunities") {
+		t.Fatalf("expected HEI fingerprint stamps, got %s", l.FieldProvenance)
+	}
+}

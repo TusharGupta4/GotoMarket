@@ -2,6 +2,8 @@ package collect
 
 import (
 	"strings"
+
+	"github.com/debpalash/OpenGTM/apps/backend-go/internal/leadweb"
 )
 
 // Institution lifecycle stamps in field_provenance["institution_status"].
@@ -142,6 +144,29 @@ func StampInstitutionStatus(l *Lead) {
 	setLeadFieldProvenance(l, map[string]any{"institution_status": DeriveInstitutionStatus(l)})
 }
 
+// hardEntityRejectReason is true for ValidateEntity failures that must never be retained
+// (job boards, coaching, K-12, listicles, truncated junk titles). Soft reasons like
+// website_not_educational / name mismatch stay eligible for needs_review retention.
+func hardEntityRejectReason(reason string) bool {
+	r := strings.ToLower(strings.TrimSpace(reason))
+	switch {
+	case r == "":
+		return false
+	case strings.HasPrefix(r, "excluded_keyword:"):
+		return true
+	case strings.Contains(r, "job_or_course"), strings.Contains(r, "job_posting"),
+		strings.Contains(r, "coaching"), strings.Contains(r, "edtech"),
+		strings.Contains(r, "k12"), strings.Contains(r, "k-12"),
+		strings.Contains(r, "directory_or_article"), strings.Contains(r, "directory_or_platform_title"),
+		strings.Contains(r, "generic_category"), strings.Contains(r, "truncated_title"),
+		strings.Contains(r, "empty_or_short"), strings.Contains(r, "regulatory_or_accreditation"),
+		strings.Contains(r, "regulatory_or_govt"):
+		return true
+	default:
+		return false
+	}
+}
+
 // retainGenuineInstitutionAtGate keeps real Indian higher-ed / registry orgs at quality_gate
 // when score/fit is low/unknown. Strict rejects (foreign, coaching, K-12, listicle) stay out.
 func retainGenuineInstitutionAtGate(l *Lead) bool {
@@ -155,9 +180,6 @@ func retainGenuineInstitutionAtGate(l *Lead) bool {
 		return false
 	}
 	prov := parseFieldProvenance(l.FieldProvenance)
-	if qs, _ := prov["qualification_state"].(string); qs == "rejected" {
-		return false
-	}
 	if class, _ := prov["org_class"].(string); class != "" {
 		low := strings.ToLower(class)
 		for _, bad := range []string{"foreign", "k12", "k-12", "school", "coaching", "directory", "job_board", "vendor"} {
@@ -169,5 +191,67 @@ func retainGenuineInstitutionAtGate(l *Lead) bool {
 	if scope, _ := ClassifyIndiaGeoEntityScope(l); scope == "foreign_rep_office" {
 		return false
 	}
-	return hasOrgIdentity(l) || retainWithoutContact(l)
+	eduOK := leadwebEduNamed(l)
+	// Soft qualification_state=rejected (e.g. class_blocked / product_fit unknown) must not
+	// drop genuine HEIs that still have durable identity — keep as cold/needs_review.
+	if qs, _ := prov["qualification_state"].(string); qs == "rejected" {
+		if !eduOK && !hasStatutoryIdentity(l) {
+			return false
+		}
+	}
+	return hasOrgIdentity(l) || retainWithoutContact(l) || eduOK
+}
+
+// retainHEIAtSoftReject is used on early quality_gate soft failures (ValidateEntity /
+// website_mismatch / ValidateLead). Requires HEI-name or statutory identity evidence so
+// generic "has a website" job-board noise is not retained.
+func retainHEIAtSoftReject(l *Lead) bool {
+	if l == nil {
+		return false
+	}
+	if coachingOrListingReason(l.Company) != "" || isListicleOrgTitle(l.Company) {
+		return false
+	}
+	prov := parseFieldProvenance(l.FieldProvenance)
+	if class, _ := prov["org_class"].(string); class != "" {
+		low := strings.ToLower(class)
+		for _, bad := range []string{"foreign", "k12", "k-12", "school", "coaching", "directory", "job_board", "vendor"} {
+			if strings.Contains(low, bad) {
+				return false
+			}
+		}
+	}
+	if scope, _ := ClassifyIndiaGeoEntityScope(l); scope == "foreign_rep_office" {
+		return false
+	}
+	if leadwebEduNamed(l) {
+		return true
+	}
+	return hasStatutoryIdentity(l)
+}
+
+func hasStatutoryIdentity(l *Lead) bool {
+	if l == nil {
+		return false
+	}
+	prov := parseFieldProvenance(l.FieldProvenance)
+	if id, _ := prov["external_id"].(string); strings.TrimSpace(id) != "" {
+		return true
+	}
+	if src, _ := prov["external_source"].(string); IsStatutoryExternalSourceLabel(src) {
+		return true
+	}
+	return false
+}
+
+func leadwebEduNamed(l *Lead) bool {
+	ok, _ := leadwebEduEntityOK(l)
+	return ok
+}
+
+func leadwebEduEntityOK(l *Lead) (bool, string) {
+	if l == nil {
+		return false, ""
+	}
+	return leadweb.EduEntityVerdict(l.Company, l.Website, l.Description)
 }

@@ -278,6 +278,11 @@ func enrichEducationalInstitutionContacts(ctx context.Context, j *job, l *Lead) 
 	fetch := func(ctx context.Context, u string, d time.Duration) (string, bool) {
 		return j.fetch(ctx, u, d)
 	}
+	// Reuse the institutional homepage fetch for HEI fingerprint fields that
+	// EnrichFromWebsites never sees on the profile-active path.
+	if home, ok := fetch(ctx, site, 10*time.Second); ok && strings.TrimSpace(home) != "" {
+		ApplyHigherEdFingerprintFromHTML(l, home, site)
+	}
 	contacts := DiscoverInstitutionalContacts(ctx, fetch, site, 8)
 	ApplyInstitutionalContacts(l, contacts)
 }

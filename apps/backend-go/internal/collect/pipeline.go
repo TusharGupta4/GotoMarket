@@ -657,6 +657,20 @@ func (j *job) run(ctx context.Context) error {
 			l.Score = leadscore.Score(l, nil)
 			l.ScoreTier = leadscore.Tier(l.Score)
 			if ok, reason := searchprofile.ValidateEntity(l.Company, l.Website, l.Description, tr); !ok {
+				// Soft entity hygiene failures: keep genuine HEIs as cold/needs_review.
+				if !hardEntityRejectReason(reason) && retainHEIAtSoftReject(l) {
+					l.ScoreTier = "cold"
+					setLeadFieldProvenance(l, map[string]any{
+						"needs_review":          true,
+						"qualification_state":   string(leadscore.StateNeedsReview),
+						"entity_reject_reason":  reason,
+						"retained_at_gate":      true,
+					})
+					StampInstitutionStatus(l)
+					targetSummary["qual:retained_entity_soft"]++
+					qualified = append(qualified, l)
+					continue
+				}
 				l.Score = 0
 				l.ScoreTier = "unqualified"
 				unq = append(unq, l)
@@ -681,6 +695,21 @@ func (j *job) run(ctx context.Context) error {
 				if reason == "" {
 					reason = "website_name_mismatch"
 				}
+				// Directory/platform site wipe or soft identity mismatch: retain genuine
+				// Indian institutions for enrichment instead of dropping them.
+				if retainHEIAtSoftReject(l) {
+					l.ScoreTier = "cold"
+					setLeadFieldProvenance(l, map[string]any{
+						"needs_review":         true,
+						"qualification_state":  string(leadscore.StateNeedsReview),
+						"website_verify_reason": reason,
+						"retained_at_gate":     true,
+					})
+					StampInstitutionStatus(l)
+					targetSummary["qual:retained_website_mismatch"]++
+					qualified = append(qualified, l)
+					continue
+				}
 				l.Score = 0
 				l.ScoreTier = "unqualified"
 				unq = append(unq, l)
@@ -688,6 +717,19 @@ func (j *job) run(ctx context.Context) error {
 				continue
 			}
 			if ok, reason := ValidateLead(l); !ok {
+				if retainHEIAtSoftReject(l) {
+					l.ScoreTier = "cold"
+					setLeadFieldProvenance(l, map[string]any{
+						"needs_review":        true,
+						"qualification_state": string(leadscore.StateNeedsReview),
+						"validate_reason":     reason,
+						"retained_at_gate":    true,
+					})
+					StampInstitutionStatus(l)
+					targetSummary["qual:retained_validate"]++
+					qualified = append(qualified, l)
+					continue
+				}
 				l.Score = 0
 				l.ScoreTier = "unqualified"
 				unq = append(unq, l)
@@ -1740,6 +1782,18 @@ func (j *job) verifySingleProfileWebsite(ctx context.Context, l *Lead) {
 		l.Description = sc.Description
 	} else if id.Description != "" && l.Description == "" {
 		l.Description = id.Description
+	}
+
+	// Profile-active path never calls EnrichFromWebsites — reuse already-fetched
+	// homepage HTML for student_strength / ERP / module / opportunity stamps.
+	if homeOk && strings.TrimSpace(homeHTML) != "" {
+		if tr != nil && !tr.IsLegacyDefault {
+			ApplyHigherEdFingerprintFromHTML(l, homeHTML, site)
+		}
+	} else if sc.Description != "" {
+		if tr != nil && !tr.IsLegacyDefault {
+			ApplyStudentStrengthFromText(l, sc.Description, site, "official_website", false)
+		}
 	}
 
 	ident.OK = true

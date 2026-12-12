@@ -381,7 +381,9 @@ func IsReceptionOrPitchInbox(email string) bool {
 // free consumer webmail rules, excluded domains, and optional website domain alignment.
 func CleanEmailForProfile(email, website string, officialVerified bool, p *SearchProfile) bool {
 	e := strings.ToLower(strings.TrimSpace(email))
-	if e == "" || leadweb.IsGenericSystemEmail(e) {
+	// Always reject npm/CSS/JS version strings (jquery-validation@1.22) and other
+	// non-plausible addresses — even when marked officialVerified.
+	if e == "" || !leadweb.IsPlausibleEmail(e) || leadweb.IsGenericSystemEmail(e) {
 		return false
 	}
 	at := strings.IndexByte(e, '@')

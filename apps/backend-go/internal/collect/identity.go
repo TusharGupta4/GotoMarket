@@ -204,8 +204,9 @@ func shouldNeedsReviewWebsite(l *Lead, site string, id leadweb.PageIdentity, rea
 	}
 	switch reason {
 	case "website_name_mismatch", "website_body_only_mention", "website_listing_or_directory_page",
-		"directory_or_platform_title", "website_unfetched", "identity_preserved_foreign_org_page":
-		// continue
+		"directory_or_platform_title", "website_unfetched", "identity_preserved_foreign_org_page",
+		"website_not_educational":
+		// continue — soft identity/content mismatches stay reviewable for genuine HEIs
 	default:
 		return false
 	}
