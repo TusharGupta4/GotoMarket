@@ -348,6 +348,10 @@ func enrichEducationalInstitutionContacts(ctx context.Context, j *job, l *Lead) 
 	if p == nil || p.IsLegacyDefault || p.EffectiveEntityMode() != searchprofile.EntityEducationalInstitution {
 		return
 	}
+	prov := parseFieldProvenance(l.FieldProvenance)
+	if done, _ := prov["edu_contacts_checked"].(bool); done {
+		return
+	}
 	site := NormalizeURL(l.Website)
 	if site == "" || !leadweb.IsOfficialInstitutionDomain(site) {
 		return
@@ -355,19 +359,20 @@ func enrichEducationalInstitutionContacts(ctx context.Context, j *job, l *Lead) 
 	fetch := func(ctx context.Context, u string, d time.Duration) (string, bool) {
 		return j.fetch(ctx, u, d)
 	}
-	// Reuse the institutional homepage fetch for HEI fingerprint fields that
-	// EnrichFromWebsites never sees on the profile-active path; also crawl
-	// /about + top portal_urls for student strength / ERP vendor.
-	pageFetch := PageFetcher(func(u string) (string, bool) {
-		return fetch(ctx, u, 8*time.Second)
-	})
-	if home, ok := fetch(ctx, site, 10*time.Second); ok && strings.TrimSpace(home) != "" {
-		ApplyHigherEdFingerprint(l, home, site, pageFetch)
+	// Only run HEI fingerprint if enrichStage did not already stamp erp_detection.
+	if _, hasERP := prov["erp_detection"]; !hasERP {
+		pageFetch := PageFetcher(func(u string) (string, bool) {
+			return fetch(ctx, u, 8*time.Second)
+		})
+		if home, ok := fetch(ctx, site, 10*time.Second); ok && strings.TrimSpace(home) != "" {
+			ApplyHigherEdFingerprint(l, home, site, pageFetch)
+		}
 	}
-	contacts := DiscoverInstitutionalContacts(ctx, fetch, site, 14)
+	contacts := DiscoverInstitutionalContacts(ctx, fetch, site, 8)
 	ApplyInstitutionalContacts(l, contacts)
 	sanitizeSecondaryPhones(l)
 	stampPhoneClassification(l)
+	setLeadFieldProvenance(l, map[string]any{"edu_contacts_checked": true})
 }
 
 func appendRolePhoneTag(prov map[string]any, phone, role, sourceURL string) []any {

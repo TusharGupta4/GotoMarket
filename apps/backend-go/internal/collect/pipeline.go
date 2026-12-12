@@ -2373,6 +2373,7 @@ func (j *job) decisionMakersStage(ctx context.Context, scored []*Lead) error {
 	var cands []*Lead
 	eduMode := j.profile != nil && !j.profile.IsLegacyDefault &&
 		j.profile.EffectiveEntityMode() == searchprofile.EntityEducationalInstitution
+	var eduTargets []*Lead
 	for _, l := range scored {
 		prov := parseFieldProvenance(l.FieldProvenance)
 		needsReview, _ := prov["needs_review"].(bool)
@@ -2382,8 +2383,46 @@ func (j *job) decisionMakersStage(ctx context.Context, scored []*Lead) error {
 			// websites are contactable even before personal LinkedIn enrichment.
 			tierOK = tierOK || l.ScoreTier == "cold" || needsReview
 			if tierOK && l.Website != "" {
-				enrichEducationalInstitutionContacts(ctx, j, l)
+				eduTargets = append(eduTargets, l)
 			}
+		}
+	}
+	if len(eduTargets) > 0 {
+		eduCtx, eduCancel := context.WithTimeout(ctx, 5*time.Minute)
+		const eduBatch = 5
+		for i := 0; i < len(eduTargets); i += eduBatch {
+			if eduCtx.Err() != nil {
+				break
+			}
+			batch := eduTargets[i:min(i+eduBatch, len(eduTargets))]
+			var wg sync.WaitGroup
+			for _, l := range batch {
+				lead := l
+				goSafe(&wg, "edu contacts "+lead.Website, func() {
+					lctx, lcancel := context.WithTimeout(eduCtx, 35*time.Second)
+					defer lcancel()
+					enrichEducationalInstitutionContacts(lctx, j, lead)
+				}, func(error) {})
+			}
+			done := make(chan struct{})
+			go func() {
+				wg.Wait()
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(40 * time.Second):
+			case <-eduCtx.Done():
+			}
+		}
+		eduCancel()
+	}
+	for _, l := range scored {
+		prov := parseFieldProvenance(l.FieldProvenance)
+		needsReview, _ := prov["needs_review"].(bool)
+		tierOK := l.ScoreTier == "hot" || l.ScoreTier == "warm"
+		if eduMode {
+			tierOK = tierOK || l.ScoreTier == "cold" || needsReview
 		}
 		if tierOK && l.DecisionMakers == "" {
 			cands = append(cands, l)
