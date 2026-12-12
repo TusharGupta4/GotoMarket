@@ -26,6 +26,8 @@ import { enrichLead, type EnrichAction } from "@/lib/api"
 import { parseScoreBreakdown, scoreLabel } from "@/lib/score-breakdown"
 import {
   formatModuleStatus,
+  erpVendorLabel,
+  lmsVendorLabel,
   formatOutreach,
   formatStudentStrength,
   parseInstitutionIntel,
@@ -464,13 +466,20 @@ export default function LeadDetailPage() {
                   <div className="text-xs text-muted-foreground">Outreach</div>
                   <div className="font-medium">{formatOutreach(intel.priorityFit?.outreach_recommendation)}</div>
                 </div>
-                {intel.erpDetection?.vendor && (
+                {(erpVendorLabel(intel.erpDetection) || lmsVendorLabel(intel.erpDetection)) && (
                   <div>
                     <div className="text-xs text-muted-foreground">Detected ERP / LMS</div>
-                    <div className="font-medium">{intel.erpDetection.vendor}</div>
-                    {(intel.erpDetection.portal_urls?.length ?? 0) > 0 && (
+                    <div className="font-medium space-y-0.5">
+                      {erpVendorLabel(intel.erpDetection) ? (
+                        <div>ERP: {erpVendorLabel(intel.erpDetection)}</div>
+                      ) : null}
+                      {lmsVendorLabel(intel.erpDetection) ? (
+                        <div>LMS: {lmsVendorLabel(intel.erpDetection)}</div>
+                      ) : null}
+                    </div>
+                    {(intel.erpDetection?.portal_urls?.length ?? 0) > 0 && (
                       <div className="text-xs text-muted-foreground truncate">
-                        {intel.erpDetection.portal_urls!.slice(0, 2).join(" · ")}
+                        {intel.erpDetection!.portal_urls!.slice(0, 2).join(" · ")}
                       </div>
                     )}
                   </div>
@@ -483,7 +492,7 @@ export default function LeadDetailPage() {
                         const entry = intel.moduleAvailability?.[mod]
                         return (
                           <Badge key={mod} variant="outline" className="text-[10px] font-normal">
-                            {mod}: {formatModuleStatus(entry?.status)}
+                            {mod}: {formatModuleStatus(entry?.status, entry?.public_check)}
                             {entry?.evidence_url ? (
                               <a className="ml-1 underline" href={entry.evidence_url} target="_blank" rel="noopener">link</a>
                             ) : null}

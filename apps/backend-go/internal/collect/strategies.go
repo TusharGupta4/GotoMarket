@@ -191,10 +191,10 @@ func (j *job) searchMaps(ctx context.Context) []*Lead {
 	return all
 }
 
-// indiaCityRotationPool is the Tier-1/2/3 India city pool for stateful Maps rotation (P1.1).
-// Order is stable: first 8 remain Delhi→Ahmedabad so cross-job cursor tests stay deterministic.
-// Appended cities cover remaining major states/UTs without reordering the existing window.
-var indiaCityRotationPool = []string{
+// indiaCityRotationBase is the original Tier-1/2/3 rotation window (47 cities).
+// Order is immutable so existing durable cursors (e.g. cursor=16) and deterministic
+// tests for the first 47 cities stay valid. Pan-India expansions append after this.
+var indiaCityRotationBase = []string{
 	// Tier-1
 	"Delhi", "Bangalore", "Mumbai", "Pune", "Hyderabad", "Chennai", "Kolkata", "Ahmedabad",
 	// Tier-2
@@ -203,30 +203,170 @@ var indiaCityRotationPool = []string{
 	// Tier-3 (core)
 	"Mysore", "Madurai", "Ranchi", "Raipur", "Guwahati", "Dehradun", "Mangalore", "Trichy",
 	"Warangal", "Jodhpur", "Amritsar", "Allahabad",
-	// Major state/UT coverage (append-only)
+	// Major state/UT coverage (append-only relative to earlier Tier-1/2/3)
 	"Kochi", "Thiruvananthapuram", "Goa", "Jammu", "Srinagar", "Shimla",
 	"Imphal", "Shillong", "Agartala", "Aizawl", "Kohima", "Itanagar", "Gangtok",
 	"Puducherry", "Port Blair",
 }
 
-func indiaDiscoveryCities(track *searchprofile.SearchProfile, query string) []string {
-	if c := GeoCity(query); c != "" {
-		return []string{c}
+// indiaCityRotationPool is the pan-India pool: fixed base + remaining unique
+// MajorCities from all 28 states + 8 UTs (append-only expansion).
+var indiaCityRotationPool = func() []string {
+	out := append([]string(nil), indiaCityRotationBase...)
+	seen := make(map[string]bool, len(out)+128)
+	for _, c := range out {
+		seen[strings.ToLower(strings.TrimSpace(c))] = true
 	}
-	if track != nil && !track.IsLegacyDefault {
-		if len(track.Geography.Cities) > 0 {
-			return append([]string(nil), track.Geography.Cities...)
+	for _, c := range searchprofile.AllIndianMajorCities() {
+		c = strings.TrimSpace(c)
+		if c == "" {
+			continue
 		}
+		key := strings.ToLower(c)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, c)
+	}
+	return out
+}()
+
+// IndiaCityRotationBaseLen is the immutable prefix length of indiaCityRotationPool.
+func IndiaCityRotationBaseLen() int { return len(indiaCityRotationBase) }
+
+// indiaGeoLevel classifies 3-level India discovery resolution.
+type indiaGeoLevel string
+
+const (
+	indiaGeoNone     indiaGeoLevel = ""
+	indiaGeoCity     indiaGeoLevel = "city"
+	indiaGeoState    indiaGeoLevel = "state"
+	indiaGeoPanIndia indiaGeoLevel = "pan_india"
+)
+
+// indiaGeoScope is the resolved City → State → Pan-India discovery window.
+type indiaGeoScope struct {
+	Level         indiaGeoLevel
+	Cities        []string
+	ResearchState string // set for state-level; city-level may map city→state
+}
+
+func (s indiaGeoScope) UsesRotation() bool {
+	return (s.Level == indiaGeoPanIndia || s.Level == indiaGeoState) &&
+		len(s.Cities) > indiaCityRotationMaxN
+}
+
+func isIndiaGeography(track *searchprofile.SearchProfile, query string) bool {
+	if track != nil && !track.IsLegacyDefault {
 		for _, c := range track.Geography.Countries {
 			if strings.EqualFold(strings.TrimSpace(c), "india") {
-				return append([]string(nil), indiaCityRotationPool...)
+				return true
 			}
 		}
 		if r := strings.ToLower(strings.TrimSpace(track.Geography.Region)); r == "india" || r == "in" {
-			return append([]string(nil), indiaCityRotationPool...)
+			return true
+		}
+		if len(track.Geography.States) > 0 {
+			for _, st := range track.Geography.States {
+				if searchprofile.CanonicalIndianState(st) != "" {
+					return true
+				}
+			}
 		}
 	}
-	return nil
+	low := strings.ToLower(query)
+	if strings.Contains(low, "india") {
+		return true
+	}
+	return len(searchprofile.ExtractIndianStates(query)) > 0
+}
+
+func resolveIndiaState(track *searchprofile.SearchProfile, query string) string {
+	if track != nil && !track.IsLegacyDefault {
+		for _, st := range track.Geography.States {
+			if canon := searchprofile.CanonicalIndianState(st); canon != "" {
+				return canon
+			}
+		}
+	}
+	states := searchprofile.ExtractIndianStates(query)
+	if len(states) == 1 {
+		return states[0]
+	}
+	return ""
+}
+
+// resolveIndiaDiscovery implements City → State → Pan-India hierarchy.
+func resolveIndiaDiscovery(track *searchprofile.SearchProfile, query string) indiaGeoScope {
+	// Level 1: explicit city (query or track) — no cursor advance.
+	if c := GeoCity(query); c != "" {
+		return indiaGeoScope{
+			Level:         indiaGeoCity,
+			Cities:        []string{c},
+			ResearchState: searchprofile.IndianStateForCity(c),
+		}
+	}
+	if track != nil && !track.IsLegacyDefault && len(track.Geography.Cities) > 0 {
+		cities := append([]string(nil), track.Geography.Cities...)
+		st := ""
+		if len(cities) == 1 {
+			st = searchprofile.IndianStateForCity(cities[0])
+		}
+		if st == "" {
+			st = resolveIndiaState(track, query)
+		}
+		return indiaGeoScope{Level: indiaGeoCity, Cities: cities, ResearchState: st}
+	}
+
+	// Level 2: Indian state → MajorCities with state-scoped rotation.
+	if state := resolveIndiaState(track, query); state != "" {
+		cities := searchprofile.MajorCitiesForState(state)
+		if len(cities) > 0 {
+			return indiaGeoScope{Level: indiaGeoState, Cities: cities, ResearchState: state}
+		}
+	}
+
+	// Level 3: pan-India pool (base + append-only MajorCities expansion).
+	if isIndiaGeography(track, query) {
+		return indiaGeoScope{
+			Level:  indiaGeoPanIndia,
+			Cities: append([]string(nil), indiaCityRotationPool...),
+		}
+	}
+	return indiaGeoScope{}
+}
+
+func indiaDiscoveryCities(track *searchprofile.SearchProfile, query string) []string {
+	return resolveIndiaDiscovery(track, query).Cities
+}
+
+// IndiaDiscoveryCities is the exported City → State → Pan-India city window.
+func IndiaDiscoveryCities(track *searchprofile.SearchProfile, query string) []string {
+	return indiaDiscoveryCities(track, query)
+}
+
+// stampResearchGeo writes research_city / research_state separately from Lead.City/State.
+func stampResearchGeo(l *Lead, researchCity, researchState string) {
+	if l == nil {
+		return
+	}
+	researchCity = strings.TrimSpace(researchCity)
+	researchState = strings.TrimSpace(researchState)
+	if researchState == "" && researchCity != "" {
+		researchState = searchprofile.IndianStateForCity(researchCity)
+	}
+	if researchCity == "" && researchState == "" {
+		return
+	}
+	patch := map[string]any{}
+	if researchCity != "" {
+		patch["research_city"] = researchCity
+	}
+	if researchState != "" {
+		patch["research_state"] = researchState
+	}
+	setLeadFieldProvenance(l, patch)
 }
 
 // rotateIndiaCities returns up to maxN cities starting at cursor, skipping visited,
@@ -300,20 +440,29 @@ func (j *job) searchMapsForTrack(ctx context.Context, track *searchprofile.Searc
 	if track != nil && !track.IsLegacyDefault {
 		qSrc = or(track.ConciseQuery, j.query)
 	}
-	cities := indiaDiscoveryCities(track, j.query)
+	scope := resolveIndiaDiscovery(track, j.query)
+	cities := scope.Cities
 	if len(cities) == 0 {
 		return nil
 	}
-	// Stateful pan-India rotation (Step 2): load durable (ws, strategy, track) cursor,
-	// rotate a bounded batch, persist workspace_settings + job intent_details.
-	// Single-city overrides (e.g. "Colleges in Mumbai") skip load/save entirely.
-	if IsPanIndiaCityRotation(track, j.query) {
-		j.loadIndiaCityRotation(ctx)
+	// Stateful city rotation: pan-India OR state-scoped (durable cursor).
+	// City-level overrides (e.g. "Colleges in Mumbai") skip load/save entirely.
+	if scope.UsesRotation() {
+		stateScope := ""
+		if scope.Level == indiaGeoState {
+			stateScope = scope.ResearchState
+		}
+		j.loadIndiaCityRotation(ctx, stateScope)
 		before := snapshotCityCursor(j.plan.Resume)
 		poolSize := len(cities)
 		cities = rotateIndiaCities(cities, &j.plan.Resume, indiaCityRotationMaxN)
-		j.saveIndiaCityRotation(ctx)
-		j.setStrategyDetail("maps", "city_rotation", cityRotationCoverage(cities, before, j.plan.Resume, poolSize))
+		j.saveIndiaCityRotation(ctx, stateScope)
+		cov := cityRotationCoverage(cities, before, j.plan.Resume, poolSize)
+		cov["geo_level"] = string(scope.Level)
+		if stateScope != "" {
+			cov["research_state"] = stateScope
+		}
+		j.setStrategyDetail("maps", "city_rotation", cov)
 		j.persistDiscoveryResume(ctx)
 	}
 	var leads []*Lead
@@ -384,6 +533,8 @@ func (j *job) searchMapsForTrack(ctx context.Context, track *searchprofile.Searc
 			if rawName != "" && rawName != companyName {
 				setLeadFieldProvenance(l, map[string]any{"raw_source_name": rawName})
 			}
+			// research_* = search geography; Lead.City remains entity/HQ city from Maps.
+			stampResearchGeo(l, city, scope.ResearchState)
 			if track != nil && !track.IsLegacyDefault {
 				stampLeadProfile(l, track, j.query)
 				if ok, _ := ValidateLeadLight(l); !ok {

@@ -129,6 +129,19 @@ func MajorCitiesForState(state string) []string {
 	return nil
 }
 
+// AllIndianMajorCities returns MajorCities across all 28 states + 8 UTs in
+// indianStateSpecs order (aliases included; caller may de-dupe).
+func AllIndianMajorCities() []string {
+	var out []string
+	for _, s := range indianStateSpecs {
+		out = append(out, s.MajorCities...)
+	}
+	return out
+}
+
+// IndianStateCount returns the number of configured Indian states + UTs.
+func IndianStateCount() int { return len(indianStateSpecs) }
+
 // IndianStateForCity maps a known Indian city name (exact, case-insensitive) to its state/UT.
 func IndianStateForCity(city string) string {
 	t := strings.TrimSpace(city)

@@ -77,21 +77,26 @@ func priorityInputFromLead(l *Lead, prov map[string]any) companyintel.PriorityFi
 		}
 	}
 	if erp, ok := prov["erp_detection"].(map[string]any); ok {
-		if v, _ := erp["vendor"].(string); strings.TrimSpace(v) != "" {
+		if v, _ := erp["erp_vendor"].(string); strings.TrimSpace(v) != "" {
+			in.HasERPPublic = true
+		} else if v, _ := erp["vendor"].(string); strings.TrimSpace(v) != "" && !isLMSVendorName(v) {
 			in.HasERPPublic = true
 		} else if urls, ok := erp["portal_urls"].([]any); ok && len(urls) > 0 {
-			in.HasERPPublic = true
-		}
-	}
-	if mods, ok := prov["module_availability"].(map[string]any); ok {
-		for _, code := range []string{"DES", "QPMS", "QBMS", "ERP"} {
-			if entry, ok := mods[code].(map[string]any); ok {
-				if st, _ := entry["status"].(string); st == "not_found_publicly" {
-					in.MissingModules = append(in.MissingModules, code)
+			// Portal URLs alone are weak evidence; only count when ERP vendor known
+			// or portal host suggests erp/student (facilities already captured as vendor).
+			if facs, ok := erp["facilities_detected"].([]any); ok {
+				for _, f := range facs {
+					fs, _ := f.(string)
+					low := strings.ToLower(fs)
+					if strings.Contains(low, "erp") || strings.Contains(low, "student") {
+						in.HasERPPublic = true
+						break
+					}
 				}
 			}
 		}
 	}
+	// unknown / checked_no_public_evidence must NOT be treated as confirmed gaps.
 	if opps, ok := prov["active_opportunities"].([]any); ok {
 		for _, raw := range opps {
 			if m, ok := raw.(map[string]any); ok {

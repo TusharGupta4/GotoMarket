@@ -447,25 +447,36 @@ func (h *collectRoutes) start(w http.ResponseWriter, r *http.Request) {
 	// The ledger row and the queue row commit together or not at all (Python cannot: two databases, so it
 	// compensates with a failed row; here a rolled-back transaction leaves nothing behind).
 	err := wc.Tx(r.Context(), func(tx pgx.Tx) error {
-		// Seed pan-India city cursor from durable workspace_settings (cross-job). Single-city
-		// query overrides skip this so they never corrupt the India-wide rotation cursor.
+		// Seed pan-India / state-scoped city cursor from durable workspace_settings.
+		// City-level overrides skip this so they never corrupt India-wide or state cursors.
 		if collect.IsPanIndiaCityRotation(resolvedProfile, query) {
 			strategyID := ""
 			if discoveryCtx != nil {
 				strategyID = discoveryCtx.TargetStrategyID
 			}
-			if st, loadErr := collect.LoadCityRotationState(r.Context(), tx, wc.WorkspaceID, strategyID, track); loadErr == nil {
+			stateScope := collect.IndiaDiscoveryStateScope(resolvedProfile, query)
+			poolLen := len(collect.IndiaCityRotationPool())
+			if stateScope != "" {
+				if cities := collect.IndiaDiscoveryCities(resolvedProfile, query); len(cities) > 0 {
+					poolLen = len(cities)
+				}
+			}
+			if st, loadErr := collect.LoadCityRotationState(r.Context(), tx, wc.WorkspaceID, strategyID, track, stateScope); loadErr == nil {
 				if st.CityCursor > 0 || len(st.VisitedCities) > 0 || st.CycleNumber > 0 {
 					plan := collect.ParseDiscoveryPlan(intentJSON)
 					collect.ApplyCityRotationToResume(&plan.Resume, st)
 					intentJSON = collect.MergeDiscoveryIntoDetails(intentJSON, plan)
+					pins := map[string]any{
+						"city_cursor_before":   st.CityCursor,
+						"visited_cities_count": len(st.VisitedCities),
+						"total_city_pool":      poolLen,
+						"cycle_number":         st.CycleNumber,
+					}
+					if stateScope != "" {
+						pins["research_state"] = stateScope
+					}
 					intentJSON = collect.MergeDiscoveryContextPins(intentJSON, map[string]any{
-						"city_rotation": map[string]any{
-							"city_cursor_before":   st.CityCursor,
-							"visited_cities_count": len(st.VisitedCities),
-							"total_city_pool":      len(collect.IndiaCityRotationPool()),
-							"cycle_number":         st.CycleNumber,
-						},
+						"city_rotation": pins,
 					})
 				}
 			}

@@ -38,9 +38,26 @@ type CityRotationState struct {
 	UpdatedAt     string   `json:"updated_at,omitempty"`
 }
 
+// normalizeStateScopeKey turns a canonical Indian state into a durable key segment.
+func normalizeStateScopeKey(stateScope string) string {
+	stateScope = strings.TrimSpace(stateScope)
+	if stateScope == "" {
+		return ""
+	}
+	if canon := searchprofile.CanonicalIndianState(stateScope); canon != "" {
+		stateScope = canon
+	}
+	stateScope = strings.ToLower(stateScope)
+	stateScope = strings.ReplaceAll(stateScope, " ", "_")
+	stateScope = strings.ReplaceAll(stateScope, "&", "and")
+	return stateScope
+}
+
 // CityRotationSettingsKey builds the workspace_settings key for a strategy/track pair.
+// Optional stateScope yields india_city_rotation:{strategy}:{track}:{state} for
+// state-level MajorCities rotation (isolated from the pan-India cursor).
 // Empty strategyID uses "default" so exploratory India-wide jobs still rotate across runs.
-func CityRotationSettingsKey(strategyID, track string) string {
+func CityRotationSettingsKey(strategyID, track string, stateScope ...string) string {
 	strategyID = strings.TrimSpace(strategyID)
 	if strategyID == "" {
 		strategyID = "default"
@@ -49,14 +66,28 @@ func CityRotationSettingsKey(strategyID, track string) string {
 	if track == "" {
 		track = postintel.TrackCustomer
 	}
-	return cityRotationSettingsPrefix + strategyID + ":" + track
+	key := cityRotationSettingsPrefix + strategyID + ":" + track
+	if len(stateScope) > 0 {
+		if sk := normalizeStateScopeKey(stateScope[0]); sk != "" {
+			key += ":" + sk
+		}
+	}
+	return key
 }
 
-// IsPanIndiaCityRotation reports whether discovery should use the stateful India city pool
-// (not a single-city query override / tiny explicit city list).
+// IsPanIndiaCityRotation reports whether discovery should use stateful city rotation
+// (pan-India pool or state-scoped MajorCities). City-only overrides return false.
 func IsPanIndiaCityRotation(track *searchprofile.SearchProfile, query string) bool {
-	cities := indiaDiscoveryCities(track, query)
-	return len(cities) > indiaCityRotationMaxN
+	return resolveIndiaDiscovery(track, query).UsesRotation()
+}
+
+// IndiaDiscoveryStateScope returns the state key segment for durable rotation, or "".
+func IndiaDiscoveryStateScope(track *searchprofile.SearchProfile, query string) string {
+	scope := resolveIndiaDiscovery(track, query)
+	if scope.Level == indiaGeoState {
+		return scope.ResearchState
+	}
+	return ""
 }
 
 // ApplyCityRotationToResume overlays durable cursor/visited/cycle onto a job resume.
@@ -99,12 +130,13 @@ func TargetStrategyIDFromDetails(intentDetails string) string {
 }
 
 // LoadCityRotationState reads durable rotation state (empty state on miss).
-func LoadCityRotationState(ctx context.Context, tx pgx.Tx, workspaceID, strategyID, track string) (CityRotationState, error) {
+// Optional stateScope selects the state-scoped cursor key.
+func LoadCityRotationState(ctx context.Context, tx pgx.Tx, workspaceID, strategyID, track string, stateScope ...string) (CityRotationState, error) {
 	var st CityRotationState
 	if tx == nil || strings.TrimSpace(workspaceID) == "" {
 		return st, nil
 	}
-	key := CityRotationSettingsKey(strategyID, track)
+	key := CityRotationSettingsKey(strategyID, track, stateScope...)
 	raw, err := gen.New(tx).GetWorkspaceSetting(ctx, gen.GetWorkspaceSettingParams{
 		WorkspaceID: workspaceID,
 		Key:         key,
@@ -126,7 +158,7 @@ func LoadCityRotationState(ctx context.Context, tx pgx.Tx, workspaceID, strategy
 }
 
 // SaveCityRotationState upserts durable rotation state under workspace RLS.
-func SaveCityRotationState(ctx context.Context, tx pgx.Tx, workspaceID, strategyID, track string, st CityRotationState) error {
+func SaveCityRotationState(ctx context.Context, tx pgx.Tx, workspaceID, strategyID, track string, st CityRotationState, stateScope ...string) error {
 	if tx == nil || strings.TrimSpace(workspaceID) == "" {
 		return nil
 	}
@@ -137,7 +169,7 @@ func SaveCityRotationState(ctx context.Context, tx pgx.Tx, workspaceID, strategy
 	if err != nil {
 		return fmt.Errorf("city_rotation: encode: %w", err)
 	}
-	key := CityRotationSettingsKey(strategyID, track)
+	key := CityRotationSettingsKey(strategyID, track, stateScope...)
 	return gen.New(tx).UpsertWorkspaceSetting(ctx, gen.UpsertWorkspaceSettingParams{
 		WorkspaceID: workspaceID,
 		Key:         key,
@@ -145,10 +177,10 @@ func SaveCityRotationState(ctx context.Context, tx pgx.Tx, workspaceID, strategy
 	})
 }
 
-// CityRotationStore optionally persists pan-India city cursor across jobs.
+// CityRotationStore optionally persists pan-India / state-scoped city cursor across jobs.
 type CityRotationStore interface {
-	LoadCityRotation(ctx context.Context, strategyID, track string) (CityRotationState, error)
-	SaveCityRotation(ctx context.Context, strategyID, track string, st CityRotationState) error
+	LoadCityRotation(ctx context.Context, strategyID, track, stateScope string) (CityRotationState, error)
+	SaveCityRotation(ctx context.Context, strategyID, track, stateScope string, st CityRotationState) error
 }
 
 func (j *job) cityRotationScope() (strategyID, track string) {
@@ -160,13 +192,13 @@ func (j *job) cityRotationScope() (strategyID, track string) {
 	return strategyID, track
 }
 
-func (j *job) loadIndiaCityRotation(ctx context.Context) {
+func (j *job) loadIndiaCityRotation(ctx context.Context, stateScope string) {
 	store, ok := j.ledger.(CityRotationStore)
 	if !ok {
 		return
 	}
 	strategyID, track := j.cityRotationScope()
-	st, err := store.LoadCityRotation(ctx, strategyID, track)
+	st, err := store.LoadCityRotation(ctx, strategyID, track, stateScope)
 	if err != nil {
 		return
 	}
@@ -177,13 +209,13 @@ func (j *job) loadIndiaCityRotation(ctx context.Context) {
 	ApplyCityRotationToResume(&j.plan.Resume, st)
 }
 
-func (j *job) saveIndiaCityRotation(ctx context.Context) {
+func (j *job) saveIndiaCityRotation(ctx context.Context, stateScope string) {
 	store, ok := j.ledger.(CityRotationStore)
 	if !ok {
 		return
 	}
 	strategyID, track := j.cityRotationScope()
-	_ = store.SaveCityRotation(ctx, strategyID, track, CityRotationFromResume(j.plan.Resume))
+	_ = store.SaveCityRotation(ctx, strategyID, track, stateScope, CityRotationFromResume(j.plan.Resume))
 }
 
 func cityRotationCoverage(selected []string, before CursorSnapshot, resume DiscoveryResume, poolSize int) map[string]any {

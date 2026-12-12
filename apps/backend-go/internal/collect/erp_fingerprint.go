@@ -9,16 +9,25 @@ import (
 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/signalscan"
 )
 
-// Higher-ed module availability states (exactly three).
+// Higher-ed module availability states.
 const (
 	ModuleAvailAvailable      = "available"
-	ModuleAvailNotFoundPublic = "not_found_publicly"
+	ModuleAvailNotFoundPublic = "not_found_publicly" // legacy; new stamps use unknown + public_check
 	ModuleAvailUnknown        = "unknown"
+	PublicCheckNoEvidence     = "checked_no_public_evidence"
+)
+
+const (
+	vendorKindERP = "erp"
+	vendorKindLMS = "lms"
 )
 
 // ERPDetection is stored under field_provenance["erp_detection"].
+// Vendor mirrors ERPVendor only (never LMS) for backward-compatible consumers.
 type ERPDetection struct {
 	Vendor             string   `json:"vendor,omitempty"`
+	ERPVendor          string   `json:"erp_vendor,omitempty"`
+	LMSVendor          string   `json:"lms_vendor,omitempty"`
 	PortalURLs         []string `json:"portal_urls,omitempty"`
 	FacilitiesDetected []string `json:"facilities_detected,omitempty"`
 	EvidenceURLs       []string `json:"evidence_urls,omitempty"`
@@ -26,8 +35,9 @@ type ERPDetection struct {
 
 // ModuleAvailStatus is one DES/QPMS/QBMS/ERP public-status entry.
 type ModuleAvailStatus struct {
-	Status      string `json:"status"` // available | not_found_publicly | unknown
+	Status      string `json:"status"` // available | unknown (legacy: not_found_publicly)
 	EvidenceURL string `json:"evidence_url,omitempty"`
+	PublicCheck string `json:"public_check,omitempty"` // checked_no_public_evidence
 }
 
 // ModuleAvailability maps DES|QPMS|QBMS|ERP → public status.
@@ -39,22 +49,26 @@ type PageFetcher func(pageURL string) (html string, ok bool)
 
 var higherEdVendors = []struct {
 	Name    string
+	Kind    string // erp | lms
 	Needles []string
 	Modules []string // which of DES/QPMS/QBMS/ERP this vendor evidences
 }{
-	{"iCloudEMS", []string{"cloudems", "icloudemes", "icloud ems"}, []string{"ERP"}},
-	{"TCS iON", []string{"tcs ion", "tcsion", "ion.tcs", "powered by tcs"}, []string{"ERP", "DES"}},
-	{"CollPoll", []string{"collpoll", "powered by collpoll"}, []string{"ERP"}},
-	{"Camu", []string{"camu.in", "camudigital", " camu ", "powered by camu"}, []string{"ERP"}},
-	{"MasterSoft", []string{"mastersoft", "mastersofterp", "powered by mastersoft"}, []string{"ERP"}},
-	{"Serosoft", []string{"serosoft", "eduwan", "powered by serosoft"}, []string{"ERP"}},
-	{"Academia", []string{"academia erp", "academiaerp"}, []string{"ERP"}},
-	{"Fedena", []string{"fedena"}, []string{"ERP"}},
-	{"Edumerge", []string{"edumerge"}, []string{"ERP"}},
-	{"Juno Campus", []string{"juno campus", "junocampus"}, []string{"ERP"}},
-	{"Moodle", []string{"moodle"}, []string{"ERP"}},
-	{"Canvas", []string{"instructure", "canvas lms", "canvas.instructure"}, []string{"ERP"}},
-	{"Koha", []string{"koha-community", "koha library", "koha-lms"}, []string{}},
+	{"iCloudEMS", vendorKindERP, []string{"cloudems", "icloudemes", "icloud ems"}, []string{"ERP"}},
+	{"TCS iON", vendorKindERP, []string{"tcs ion", "tcsion", "ion.tcs", "powered by tcs"}, []string{"ERP", "DES"}},
+	{"CollPoll", vendorKindERP, []string{"collpoll", "powered by collpoll"}, []string{"ERP"}},
+	{"Camu", vendorKindERP, []string{"camu.in", "camudigital", " camu ", "powered by camu"}, []string{"ERP"}},
+	{"MasterSoft", vendorKindERP, []string{"mastersoft", "mastersofterp", "powered by mastersoft"}, []string{"ERP"}},
+	{"Serosoft", vendorKindERP, []string{"serosoft", "eduwan", "powered by serosoft"}, []string{"ERP"}},
+	{"Academia", vendorKindERP, []string{"academia erp", "academiaerp"}, []string{"ERP"}},
+	{"Fedena", vendorKindERP, []string{"fedena"}, []string{"ERP"}},
+	{"Edumerge", vendorKindERP, []string{"edumerge"}, []string{"ERP"}},
+	{"Juno Campus", vendorKindERP, []string{"juno campus", "junocampus"}, []string{"ERP"}},
+	{"Moodle", vendorKindLMS, []string{"moodle"}, nil},
+	{"Canvas", vendorKindLMS, []string{"instructure", "canvas lms", "canvas.instructure"}, nil},
+	{"Google Classroom", vendorKindLMS, []string{"google classroom", "classroom.google"}, nil},
+	{"Blackboard", vendorKindLMS, []string{"blackboard learn", "blackboard.com", "powered by blackboard"}, nil},
+	{"Sakai", vendorKindLMS, []string{"sakai lms", "sakaiproject", "powered by sakai"}, nil},
+	{"Koha", "", []string{"koha-community", "koha library", "koha-lms"}, nil},
 }
 
 var portalHostPrefixes = []string{
@@ -70,7 +84,8 @@ var heiAboutPaths = []string{
 }
 
 // FingerprintHigherEdTech detects public ERP/LMS/exam portals from HTML + hrefs.
-// Empty HTML → all modules unknown. Checked page with no evidence → not_found_publicly.
+// Empty HTML → all modules unknown. Checked page with no evidence → unknown +
+// public_check=checked_no_public_evidence (never imply confirmed absence).
 func FingerprintHigherEdTech(html, pageURL string, linkHrefs []string) (ERPDetection, ModuleAvailability) {
 	avail := ModuleAvailability{
 		"DES":  {Status: ModuleAvailUnknown},
@@ -112,7 +127,7 @@ func FingerprintHigherEdTech(html, pageURL string, linkHrefs []string) (ERPDetec
 				case strings.Contains(pref, "erp") || strings.Contains(pref, "student"):
 					markModuleAvailable(avail, "ERP", u)
 				case strings.Contains(pref, "lms") || strings.Contains(pref, "moodle"):
-					markModuleAvailable(avail, "ERP", u)
+					// LMS portal ≠ ERP module evidence.
 					det.FacilitiesDetected = appendUniqueStr(det.FacilitiesDetected, "lms")
 				}
 				break
@@ -133,9 +148,11 @@ func FingerprintHigherEdTech(html, pageURL string, linkHrefs []string) (ERPDetec
 
 	if checked {
 		for k, st := range avail {
-			if st.Status == ModuleAvailUnknown {
-				// Website/portals were inspected; no public evidence for this module.
-				avail[k] = ModuleAvailStatus{Status: ModuleAvailNotFoundPublic}
+			if st.Status == ModuleAvailUnknown && st.PublicCheck == "" {
+				avail[k] = ModuleAvailStatus{
+					Status:      ModuleAvailUnknown,
+					PublicCheck: PublicCheckNoEvidence,
+				}
 			}
 		}
 	}
@@ -157,9 +174,6 @@ func applyVendorNeedles(low, pageURL string, det *ERPDetection, avail ModuleAvai
 		if !hit {
 			continue
 		}
-		if det.Vendor == "" {
-			det.Vendor = v.Name
-		}
 		det.FacilitiesDetected = appendUniqueStr(det.FacilitiesDetected, v.Name)
 		ev := pageURL
 		if ev == "" && len(det.EvidenceURLs) > 0 {
@@ -168,8 +182,24 @@ func applyVendorNeedles(low, pageURL string, det *ERPDetection, avail ModuleAvai
 		if ev != "" {
 			det.EvidenceURLs = appendUniqueStr(det.EvidenceURLs, ev)
 		}
-		for _, mod := range v.Modules {
-			markModuleAvailable(avail, mod, ev)
+		switch v.Kind {
+		case vendorKindERP:
+			if det.ERPVendor == "" {
+				det.ERPVendor = v.Name
+			}
+			if det.Vendor == "" {
+				det.Vendor = v.Name
+			}
+			for _, mod := range v.Modules {
+				markModuleAvailable(avail, mod, ev)
+			}
+		case vendorKindLMS:
+			if det.LMSVendor == "" {
+				det.LMSVendor = v.Name
+			}
+			// Never promote LMS into Vendor/ERPVendor.
+		default:
+			// Library / other tooling — facilities only.
 		}
 	}
 }
@@ -180,6 +210,7 @@ func markModuleAvailable(avail ModuleAvailability, mod, evidenceURL string) {
 	}
 	st := avail[mod]
 	st.Status = ModuleAvailAvailable
+	st.PublicCheck = ""
 	if evidenceURL != "" {
 		st.EvidenceURL = evidenceURL
 	}
@@ -205,8 +236,18 @@ func StampERPDetection(l *Lead, det ERPDetection, avail ModuleAvailability) {
 	if l == nil {
 		return
 	}
+	// Keep Vendor == ERPVendor only (auditor-safe).
+	if det.ERPVendor != "" {
+		det.Vendor = det.ERPVendor
+	} else if isLMSVendorName(det.Vendor) {
+		if det.LMSVendor == "" {
+			det.LMSVendor = det.Vendor
+		}
+		det.Vendor = ""
+	}
 	patch := map[string]any{}
-	if det.Vendor != "" || len(det.PortalURLs) > 0 || len(det.FacilitiesDetected) > 0 {
+	if det.Vendor != "" || det.ERPVendor != "" || det.LMSVendor != "" ||
+		len(det.PortalURLs) > 0 || len(det.FacilitiesDetected) > 0 {
 		patch["erp_detection"] = det
 	}
 	if len(avail) > 0 {
@@ -215,20 +256,31 @@ func StampERPDetection(l *Lead, det ERPDetection, avail ModuleAvailability) {
 	if len(patch) > 0 {
 		setLeadFieldProvenance(l, patch)
 	}
-	if det.Vendor != "" {
-		l.Technologies = mergeTechCSV(l.Technologies, det.Vendor)
+	if det.ERPVendor != "" {
+		l.Technologies = mergeTechCSV(l.Technologies, det.ERPVendor)
+	}
+	if det.LMSVendor != "" {
+		l.Technologies = mergeTechCSV(l.Technologies, det.LMSVendor)
 	}
 	for _, f := range det.FacilitiesDetected {
-		if strings.EqualFold(f, det.Vendor) {
+		if strings.EqualFold(f, det.ERPVendor) || strings.EqualFold(f, det.LMSVendor) {
 			continue
 		}
-		// Keep facility tags terse in Technologies only for known product names.
 		for _, v := range higherEdVendors {
 			if strings.EqualFold(f, v.Name) {
 				l.Technologies = mergeTechCSV(l.Technologies, v.Name)
 			}
 		}
 	}
+}
+
+func isLMSVendorName(name string) bool {
+	for _, v := range higherEdVendors {
+		if v.Kind == vendorKindLMS && strings.EqualFold(v.Name, name) {
+			return true
+		}
+	}
+	return false
 }
 
 func mergeTechCSV(existing, add string) string {
@@ -297,9 +349,10 @@ func ApplyHigherEdFingerprint(l *Lead, html, pageURL string, fetch PageFetcher) 
 				continue
 			}
 			low := strings.ToLower(portalHTML)
-			before := det.Vendor
+			beforeERP, beforeLMS := det.ERPVendor, det.LMSVendor
 			applyVendorNeedles(low, pu, &det, avail)
-			if det.Vendor != "" && det.Vendor != before {
+			if (det.ERPVendor != "" && det.ERPVendor != beforeERP) ||
+				(det.LMSVendor != "" && det.LMSVendor != beforeLMS) {
 				det.EvidenceURLs = appendUniqueStr(det.EvidenceURLs, pu)
 			}
 		}
@@ -315,8 +368,20 @@ func ApplyHigherEdFingerprint(l *Lead, html, pageURL string, fetch PageFetcher) 
 
 func mergeERPDetection(a, b ERPDetection) ERPDetection {
 	out := a
+	if out.ERPVendor == "" {
+		out.ERPVendor = b.ERPVendor
+	}
+	if out.LMSVendor == "" {
+		out.LMSVendor = b.LMSVendor
+	}
 	if out.Vendor == "" {
 		out.Vendor = b.Vendor
+	}
+	// Prefer ERP as Vendor when present.
+	if out.ERPVendor != "" {
+		out.Vendor = out.ERPVendor
+	} else if isLMSVendorName(out.Vendor) {
+		out.Vendor = ""
 	}
 	for _, u := range b.PortalURLs {
 		out.PortalURLs = appendUniqueStr(out.PortalURLs, u)
@@ -347,8 +412,11 @@ func mergeModuleAvailability(a, b ModuleAvailability) ModuleAvailability {
 			out[k] = v
 			continue
 		}
-		if cur.Status == ModuleAvailUnknown && v.Status != ModuleAvailUnknown {
-			out[k] = v
+		if cur.Status == ModuleAvailUnknown && v.Status == ModuleAvailUnknown {
+			// Preserve public_check metadata when either side recorded a check.
+			if cur.PublicCheck == "" && v.PublicCheck != "" {
+				out[k] = v
+			}
 		}
 	}
 	return out

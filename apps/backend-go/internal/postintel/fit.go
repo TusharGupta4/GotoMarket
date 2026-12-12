@@ -452,20 +452,26 @@ func priorityInputFromProvenance(prov, email, phone, contactPerson string, fitSc
 		}
 	}
 	if erp, ok := pm["erp_detection"].(map[string]any); ok {
-		if v, _ := erp["vendor"].(string); strings.TrimSpace(v) != "" {
+		if v, _ := erp["erp_vendor"].(string); strings.TrimSpace(v) != "" {
 			in.HasERPPublic = true
-		} else if urls, ok := erp["portal_urls"].([]any); ok && len(urls) > 0 {
-			in.HasERPPublic = true
-		}
-	}
-	if mods, ok := pm["module_availability"].(map[string]any); ok {
-		for _, code := range []string{"DES", "QPMS", "QBMS", "ERP"} {
-			if entry, ok := mods[code].(map[string]any); ok {
-				if st, _ := entry["status"].(string); st == "not_found_publicly" {
-					in.MissingModules = append(in.MissingModules, code)
+		} else if v, _ := erp["vendor"].(string); strings.TrimSpace(v) != "" {
+			low := strings.ToLower(v)
+			if !strings.Contains(low, "moodle") && !strings.Contains(low, "canvas") &&
+				!strings.Contains(low, "blackboard") && !strings.Contains(low, "sakai") &&
+				!strings.Contains(low, "google classroom") {
+				in.HasERPPublic = true
+			}
+		} else if facs, ok := erp["facilities_detected"].([]any); ok {
+			for _, f := range facs {
+				fs, _ := f.(string)
+				low := strings.ToLower(fs)
+				if strings.Contains(low, "erp") || strings.Contains(low, "student") {
+					in.HasERPPublic = true
+					break
 				}
 			}
 		}
 	}
+	// unknown / checked_no_public_evidence is not a confirmed module gap.
 	return in
 }

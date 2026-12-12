@@ -20,6 +20,8 @@ export interface StudentStrength {
 
 export interface ERPDetection {
   vendor?: string
+  erp_vendor?: string
+  lms_vendor?: string
   portal_urls?: string[]
   facilities_detected?: string[]
   evidence_urls?: string[]
@@ -28,6 +30,7 @@ export interface ERPDetection {
 export interface ModuleAvailEntry {
   status: ModuleAvailStatus | string
   evidence_url?: string
+  public_check?: string
 }
 
 export interface PriorityFit {
@@ -54,6 +57,8 @@ export interface InstitutionIntel {
   priorityFit?: PriorityFit
   moduleFits?: Array<Record<string, unknown>>
   activeOpportunities?: ActiveOpportunity[]
+  researchCity?: string
+  researchState?: string
 }
 
 export function parseProvenanceObject(raw?: string | null): Record<string, unknown> {
@@ -101,6 +106,8 @@ export function parseInstitutionIntel(fieldProvenance?: string | null): Institut
     priorityFit: priority,
     moduleFits,
     activeOpportunities: opps,
+    researchCity: typeof p.research_city === "string" ? p.research_city : undefined,
+    researchState: typeof p.research_state === "string" ? p.research_state : undefined,
   }
 }
 
@@ -115,16 +122,32 @@ export function formatStudentStrength(ss?: StudentStrength): string {
   return `${ss.value.toLocaleString()}${src}${year}`
 }
 
-export function formatModuleStatus(status?: string): string {
-  switch (status) {
+/** Auditor-honest label: legacy not_found_publicly reads as Unknown. */
+export function formatModuleStatus(status?: string, publicCheck?: string): string {
+  const normalized = status === "not_found_publicly" ? "unknown" : status
+  switch (normalized) {
     case "available":
       return "Available"
-    case "not_found_publicly":
-      return "Not Found Publicly"
     case "unknown":
+      if (publicCheck === "checked_no_public_evidence") {
+        return "Unknown (no public evidence)"
+      }
+      return "Unknown"
+    case "not_found_publicly":
+      return "Unknown"
     default:
       return "Unknown"
   }
+}
+
+export function erpVendorLabel(erp?: ERPDetection): string {
+  if (!erp) return ""
+  return (erp.erp_vendor || erp.vendor || "").trim()
+}
+
+export function lmsVendorLabel(erp?: ERPDetection): string {
+  if (!erp) return ""
+  return (erp.lms_vendor || "").trim()
 }
 
 export function formatOutreach(rec?: string): string {

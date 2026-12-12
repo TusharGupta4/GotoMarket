@@ -393,11 +393,77 @@ func compareLeads(t *testing.T, label string, got []*Lead, want []map[string]any
 		w := jsonNorm(want[i]).(map[string]any)
 		if !reflect.DeepEqual(g, w) {
 			for k := range w {
+				if k == "field_provenance" && provenanceCompatible(g[k], w[k]) {
+					continue
+				}
 				if !reflect.DeepEqual(g[k], w[k]) {
 					t.Errorf("%s: lead %d (%v) field %s = %#v want %#v", label, i, w["company"], k, g[k], w[k])
 				}
 			}
 		}
+	}
+}
+
+// provenanceCompatible treats additive research_city/research_state stamps as
+// compatible with older golden vectors that omit them (Phase A2).
+func provenanceCompatible(got, want any) bool {
+	gm := parseProvAny(got)
+	wm := parseProvAny(want)
+	if gm == nil && wm == nil {
+		return true
+	}
+	if wm == nil {
+		// want empty/absent — allow got that only has research geo stamps.
+		if gm == nil {
+			return true
+		}
+		for k := range gm {
+			if k != "research_city" && k != "research_state" {
+				return false
+			}
+		}
+		return true
+	}
+	if gm == nil {
+		return false
+	}
+	for k, wv := range wm {
+		if !reflect.DeepEqual(gm[k], wv) {
+			return false
+		}
+	}
+	for k := range gm {
+		if _, ok := wm[k]; ok {
+			continue
+		}
+		if k != "research_city" && k != "research_state" {
+			return false
+		}
+	}
+	return true
+}
+
+func parseProvAny(v any) map[string]any {
+	switch t := v.(type) {
+	case nil:
+		return nil
+	case string:
+		s := strings.TrimSpace(t)
+		if s == "" {
+			return nil
+		}
+		m := map[string]any{}
+		if json.Unmarshal([]byte(s), &m) != nil {
+			return nil
+		}
+		return m
+	case map[string]any:
+		if len(t) == 0 {
+			return nil
+		}
+		return t
+	default:
+		return nil
 	}
 }
 

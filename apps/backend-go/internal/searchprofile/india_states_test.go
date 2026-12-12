@@ -3,8 +3,25 @@ package searchprofile
 import (
 	"context"
 	"slices"
+	"strings"
 	"testing"
 )
+
+func TestAllIndianMajorCitiesCoversStatesAndUTs(t *testing.T) {
+	cities := AllIndianMajorCities()
+	if len(cities) < 100 {
+		t.Fatalf("expected broad MajorCities coverage, got %d", len(cities))
+	}
+	if IndianStateCount() != 36 {
+		t.Fatalf("expected 36 states+UTs, got %d", IndianStateCount())
+	}
+	joined := strings.ToLower(strings.Join(cities, ","))
+	for _, want := range []string{"mumbai", "nashik", "jaipur", "tirupati", "port blair", "leh"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing %s in AllIndianMajorCities", want)
+		}
+	}
+}
 
 func TestExtractIndianStatesAndVariations(t *testing.T) {
 	// All 28 states + 8 UTs should resolve to canonical names.
