@@ -33,6 +33,8 @@ var cnameVendorDomains = []struct {
 	{"junocampus.com", "Juno Campus", vendorKindERP},
 	{"linways.com", "Linways", vendorKindERP},
 	{"entab.in", "Entab", vendorKindERP},
+	{"samarth.edu.in", "Samarth", vendorKindERP},
+	{"samarth.ac.in", "Samarth", vendorKindERP},
 	// LMS
 	{"moodlecloud.com", "Moodle", vendorKindLMS},
 	{"instructure.com", "Canvas", vendorKindLMS},

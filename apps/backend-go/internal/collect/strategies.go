@@ -672,12 +672,19 @@ func (j *job) searchAndScrapeForTrack(ctx context.Context, track *searchprofile.
 	}
 	j.progress("web", fmt.Sprintf("🔍 Web search: %d queries...", len(expanded)))
 	seen := map[string]bool{}
+	softStopped := false
+queryLoop:
 	for i, q := range expanded {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || webSoftDeadlineExceeded(ctx) {
+			softStopped = ctx.Err() == nil
 			break
 		}
 		j.progress("web", fmt.Sprintf("🔎 [%d/%d] %s", i+1, len(expanded), pyRepr(q)))
 		for _, r := range j.search(ctx, q, 15) {
+			if ctx.Err() != nil || webSoftDeadlineExceeded(ctx) {
+				softStopped = ctx.Err() == nil
+				break queryLoop
+			}
 			if r.Href == "" {
 				continue
 			}
@@ -861,8 +868,31 @@ func (j *job) searchAndScrapeForTrack(ctx context.Context, track *searchprofile.
 			break
 		}
 	}
+	if softStopped {
+		j.setStrategyDetail("web", "soft_deadline_stop", true)
+		j.setStrategyDetail("web", "soft_deadline_leads", len(leads))
+		j.progress("web", fmt.Sprintf("⏱️ Web soft-deadline stop: keeping %d leads before stage timeout", len(leads)))
+	}
 	j.progress("web", fmt.Sprintf("🔍 Web search done: %d leads (%d AI calls)", len(leads), aiUsed))
 	return leads
+}
+
+// webSoftDeadlineMargin leaves headroom before StrategyTimeout so partial results
+// can be returned instead of racing the hard 180s abort.
+const webSoftDeadlineMargin = 40 * time.Second
+
+func webSoftDeadlineExceeded(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	if ctx.Err() != nil {
+		return true
+	}
+	dl, ok := ctx.Deadline()
+	if !ok {
+		return false
+	}
+	return time.Until(dl) <= webSoftDeadlineMargin
 }
 
 // preserveTimedOutWebCandidate retains credible unverified official-domain hits

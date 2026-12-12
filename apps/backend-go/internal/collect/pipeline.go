@@ -1256,6 +1256,34 @@ func (j *job) runStrategy(ctx context.Context, t strategy, sid int64) ([]*Lead, 
 		return nil, nil
 	case sctx.Err() == context.DeadlineExceeded && ctx.Err() == nil:
 		secs := int(j.r.Knobs.StrategyTimeout / time.Second)
+		// Keep any leads already extracted — discarding them made web stage report
+		// output_count=0 despite dozens of SERP hits (soft-deadline / partial fix).
+		if len(leads) > 0 {
+			var samples []any
+			for _, l := range slice2(leads, 10) {
+				samples = append(samples, l.Company)
+			}
+			d := dict{
+				{"error", fmt.Sprintf("Timed out after %ds", secs)},
+				{"partial", true},
+				{"timed_out_with_results", true},
+				{"samples", orEmpty(samples)},
+			}
+			if len(provSnap) > 0 {
+				d = append(d, kv{"provider_telemetry", provSnap})
+			}
+			if extra := j.getStrategyDetails(t.name); len(extra) > 0 {
+				d = append(d, extra...)
+			}
+			if err := j.completeStage(ctx, sid, StageResult{
+				Status: "done", OutputCount: len(leads), Details: pyDumps(d),
+			}); err != nil {
+				return nil, err
+			}
+			j.progress(t.name, fmt.Sprintf("⚠️ %s timed out with %d partial leads", t.name, len(leads)),
+				"leads_found", len(leads))
+			return leads, nil
+		}
 		d := dict{{"error", fmt.Sprintf("Timed out after %ds", secs)}}
 		if len(provSnap) > 0 {
 			d = append(d, kv{"provider_telemetry", provSnap})

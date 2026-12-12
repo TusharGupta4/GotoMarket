@@ -67,6 +67,7 @@ var higherEdVendors = []struct {
 	{"Juno Campus", vendorKindERP, []string{"juno campus", "junocampus"}, []string{"ERP"}},
 	{"Linways", vendorKindERP, []string{"linways", "powered by linways"}, []string{"ERP"}},
 	{"Entab", vendorKindERP, []string{"entab", "schoolpad", "powered by entab"}, []string{"ERP"}},
+	{"Samarth", vendorKindERP, []string{"samarth.edu.in", "samarth.ac.in", "samarth egov", "samarth e-gov", "powered by samarth", "samarth portal"}, []string{"ERP"}},
 	{"Moodle", vendorKindLMS, []string{"moodle"}, nil},
 	{"Canvas", vendorKindLMS, []string{"instructure", "canvas lms", "canvas.instructure"}, nil},
 	{"Google Classroom", vendorKindLMS, []string{"google classroom", "classroom.google"}, nil},
@@ -75,16 +76,126 @@ var higherEdVendors = []struct {
 	{"Koha", "", []string{"koha-community", "koha library", "koha-lms"}, nil},
 }
 
+// portalHostPrefixes match subdomain hosts only (erp.uni.ac.in). Path matching
+// uses isPortalURL so /student-welfare PDFs are not treated as portals.
 var portalHostPrefixes = []string{
 	"erp.", "studentportal.", "students.", "student.", "lms.", "moodle.",
 	"exams.", "onlineexam.", "exam.", "results.", "coe.", "examination.",
 }
 
-var heiAboutPaths = []string{
-	"/about", "/about-us", "/aboutus", "/at-a-glance", "/about-university",
-	"/university-at-a-glance", "/facts-and-figures", "/facts", "/overview",
-	"/iqac", "/nirf", "/naac", "/mandatory-disclosure", "/disclosures",
-	"/statistics", "/student-strength",
+// heiAboutPathsPriority is the capped about/facts probe list (budget-safe).
+// Full historical list remains for reference in comments / tests if needed.
+var heiAboutPathsPriority = []string{
+	"/about", "/about-us", "/at-a-glance", "/facts-and-figures",
+	"/iqac", "/statistics", "/student-strength",
+}
+
+// heiAboutPathsMax bounds sequential about probing so NIRF/portal work keeps budget.
+const heiAboutPathsMax = 5
+
+// heiAboutBudget is the soft cap for about-page probing inside heiExtraBudget.
+const heiAboutBudget = 8 * time.Second
+
+// Deprecated alias kept for any external references; prefer heiAboutPathsPriority.
+var heiAboutPaths = heiAboutPathsPriority
+
+// portalPathReject substrings that look like "student" but are never login portals.
+var portalPathReject = []string{
+	"student-welfare", "student_welfare", "students-welfare",
+	"student-club", "students-club", "student-outbound", "students-outbound",
+	"student-code", "code-of-conduct", "student-handbook", "students-handbook",
+	"student-life", "student-activity", "student-activities", "student-affairs",
+	"student-grievance", "anti-ragging", "scholarship",
+}
+
+// portalPathAccept are path cues that indicate a real ERP/LMS/exam portal.
+var portalPathAccept = []string{
+	"/login", "/signin", "/sign-in", "/portal", "/erp", "/lms",
+	"/student-portal", "/studentportal", "/students-portal",
+	"/examination", "/exam-portal", "/exams/", "/onlineexam",
+	"/results/", "/result/", "/coe/", "/samarth",
+}
+
+// classifyPortalURL returns a facility kind when the URL is a real portal/login host or path.
+func classifyPortalURL(host, path, fullLower string) (kind string, ok bool) {
+	host = strings.ToLower(strings.TrimSpace(host))
+	path = strings.ToLower(strings.TrimSpace(path))
+	fullLower = strings.ToLower(fullLower)
+
+	// Never treat document downloads / welfare pages as portals.
+	if strings.HasSuffix(path, ".pdf") || strings.Contains(fullLower, ".pdf") {
+		return "", false
+	}
+	for _, bad := range portalPathReject {
+		if strings.Contains(path, bad) || strings.Contains(fullLower, bad) {
+			return "", false
+		}
+	}
+
+	// Host subdomain prefixes are strong portal signals.
+	for _, pref := range portalHostPrefixes {
+		if strings.HasPrefix(host, pref) {
+			return strings.TrimSuffix(pref, "."), true
+		}
+	}
+
+	// Path match: require an explicit portal/login cue (not bare /student-*).
+	for _, cue := range portalPathAccept {
+		if strings.Contains(path, cue) || strings.Contains(fullLower, cue) {
+			switch {
+			case strings.Contains(cue, "exam") || strings.Contains(cue, "result") || strings.Contains(cue, "coe"):
+				return "exam", true
+			case strings.Contains(cue, "lms"):
+				return "lms", true
+			case strings.Contains(cue, "samarth") || strings.Contains(cue, "erp"):
+				return "erp", true
+			default:
+				return "studentportal", true
+			}
+		}
+	}
+	return "", false
+}
+
+func portalURLScore(u string) int {
+	low := strings.ToLower(u)
+	host := ""
+	path := ""
+	if parsed, err := url.Parse(u); err == nil {
+		host = strings.ToLower(parsed.Hostname())
+		path = strings.ToLower(parsed.Path)
+	}
+	s := 0
+	for _, pref := range portalHostPrefixes {
+		if strings.HasPrefix(host, pref) {
+			s += 10
+			break
+		}
+	}
+	for _, cue := range []string{"/login", "/portal", "/erp", "/lms", "/samarth", "student-portal"} {
+		if strings.Contains(path, cue) || strings.Contains(low, cue) {
+			s += 5
+		}
+	}
+	if strings.Contains(host, "exam") || strings.Contains(host, "coe") || strings.Contains(host, "result") {
+		s += 3
+	}
+	return s
+}
+
+func sortPortalURLs(urls []string) []string {
+	if len(urls) < 2 {
+		return urls
+	}
+	out := append([]string(nil), urls...)
+	for i := 1; i < len(out); i++ {
+		j := i
+		for j > 0 && portalURLScore(out[j]) > portalURLScore(out[j-1]) {
+			out[j], out[j-1] = out[j-1], out[j]
+			j--
+		}
+	}
+	return out
 }
 
 // FingerprintHigherEdTech detects public ERP/LMS/exam portals from HTML + hrefs.
@@ -108,33 +219,32 @@ func FingerprintHigherEdTech(html, pageURL string, linkHrefs []string) (ERPDetec
 	det := ERPDetection{}
 	checked := html != "" || len(linkHrefs) > 0
 
-	// Portal subdomains / paths from links.
+	// Portal subdomains / real portal paths from links (never student-welfare PDFs).
 	for _, href := range linkHrefs {
 		u := strings.TrimSpace(href)
 		if u == "" {
 			continue
 		}
 		host := ""
+		path := ""
 		if parsed, err := url.Parse(u); err == nil {
 			host = strings.ToLower(parsed.Hostname())
+			path = strings.ToLower(parsed.Path)
 		}
 		lu := strings.ToLower(u)
-		for _, pref := range portalHostPrefixes {
-			if strings.HasPrefix(host, pref) || strings.Contains(lu, "/"+strings.TrimSuffix(pref, ".")) {
-				det.PortalURLs = appendUniqueStr(det.PortalURLs, u)
-				det.EvidenceURLs = appendUniqueStr(det.EvidenceURLs, u)
-				fac := strings.TrimSuffix(pref, ".")
-				det.FacilitiesDetected = appendUniqueStr(det.FacilitiesDetected, fac)
-				switch {
-				case strings.Contains(pref, "exam") || strings.Contains(pref, "result") || strings.Contains(pref, "coe"):
-					markModuleAvailable(avail, "DES", u)
-				case strings.Contains(pref, "erp") || strings.Contains(pref, "student"):
-					markModuleAvailable(avail, "ERP", u)
-				case strings.Contains(pref, "lms") || strings.Contains(pref, "moodle"):
-					// LMS portal ≠ ERP module evidence.
-					det.FacilitiesDetected = appendUniqueStr(det.FacilitiesDetected, "lms")
-				}
-				break
+		kind, ok := classifyPortalURL(host, path, lu)
+		if ok {
+			det.PortalURLs = appendUniqueStr(det.PortalURLs, u)
+			det.EvidenceURLs = appendUniqueStr(det.EvidenceURLs, u)
+			det.FacilitiesDetected = appendUniqueStr(det.FacilitiesDetected, kind)
+			switch {
+			case kind == "exam" || kind == "exams" || kind == "result" || kind == "results" ||
+				kind == "coe" || kind == "examination" || kind == "onlineexam":
+				markModuleAvailable(avail, "DES", u)
+			case kind == "erp" || kind == "student" || kind == "studentportal" || kind == "students":
+				markModuleAvailable(avail, "ERP", u)
+			case kind == "lms" || kind == "moodle":
+				det.FacilitiesDetected = appendUniqueStr(det.FacilitiesDetected, "lms")
 			}
 		}
 		// Heuristic path cues for question-bank / paper systems (public only).
@@ -147,6 +257,7 @@ func FingerprintHigherEdTech(html, pageURL string, linkHrefs []string) (ERPDetec
 			det.EvidenceURLs = appendUniqueStr(det.EvidenceURLs, u)
 		}
 	}
+	det.PortalURLs = sortPortalURLs(det.PortalURLs)
 
 	applyVendorNeedles(low, pageURL, &det, avail)
 
@@ -322,7 +433,8 @@ func ApplyHigherEdFingerprintFromHTML(l *Lead, html, pageURL string) {
 
 // ApplyHigherEdFingerprint is the full HEI fingerprint path: homepage + optional
 // /about + NIRF/NAAC docs + portal CNAME/login fingerprinting.
-// Extra NIRF + portal work is capped by heiExtraBudget (20s) per lead.
+// Extra work is capped by heiExtraBudget (20s). Order is intentional so CNAME +
+// homepage NIRF/PDFs run before slow about-path probing can exhaust the budget.
 func ApplyHigherEdFingerprint(l *Lead, html, pageURL string, fetch PageFetcher) {
 	if l == nil {
 		return
@@ -340,13 +452,23 @@ func ApplyHigherEdFingerprint(l *Lead, html, pageURL string, fetch PageFetcher) 
 	strengthBlob := html
 
 	if fetch != nil {
+		// 1) Cheap CNAME on homepage-discovered portals (must run before about probing).
+		FingerprintPortalCNAMEs(ctx, &det)
+
+		// 2) Homepage NIRF/NAAC PDF/page hits while budget is still fresh.
+		enrichStudentStrengthFromNIRF(ctx, l, html, pageURL, fetch)
+
+		// 3) Bounded about/facts probing (max 5 paths / ~8s) — never eat the full 20s.
+		aboutCtx, aboutCancel := context.WithTimeout(ctx, heiAboutBudget)
 		base := strings.TrimRight(NormalizeURL(pageURL), "/")
-		for _, path := range heiAboutPaths {
-			if ctx.Err() != nil {
+		probed := 0
+		for _, path := range heiAboutPathsPriority {
+			if aboutCtx.Err() != nil || probed >= heiAboutPathsMax {
 				break
 			}
 			aboutURL := base + path
 			aboutHTML, ok := fetch(aboutURL)
+			probed++
 			if !ok || strings.TrimSpace(aboutHTML) == "" {
 				continue
 			}
@@ -354,14 +476,19 @@ func ApplyHigherEdFingerprint(l *Lead, html, pageURL string, fetch PageFetcher) 
 			more := leadweb.Links(aboutHTML, aboutURL)
 			hrefs = append(hrefs, more...)
 		}
-		det2, avail2 := FingerprintHigherEdTech(html, pageURL, hrefs)
+		aboutCancel()
+
+		det2, avail2 := FingerprintHigherEdTech(html+"\n"+strengthBlob, pageURL, hrefs)
 		det = mergeERPDetection(det, det2)
 		avail = mergeModuleAvailability(avail, avail2)
+		det.PortalURLs = sortPortalURLs(det.PortalURLs)
 
-		// B2: DNS CNAME fingerprinting on portal hosts (fast, 2s each, skipped if private).
-		FingerprintPortalCNAMEs(ctx, &det)
+		// 4) CNAME again for any newly discovered portal hosts.
+		if ctx.Err() == nil {
+			FingerprintPortalCNAMEs(ctx, &det)
+		}
 
-		// B2: portal login HTML / script / asset fingerprinting (top 2–3 portals).
+		// 5) Portal login HTML / script / asset fingerprinting (top 2–3 real portals).
 		for i, pu := range det.PortalURLs {
 			if i >= 3 || ctx.Err() != nil {
 				break
@@ -373,8 +500,12 @@ func ApplyHigherEdFingerprint(l *Lead, html, pageURL string, fetch PageFetcher) 
 			FingerprintPortalLoginHTML(portalHTML, pu, &det, avail)
 		}
 
-		// B1: NIRF / NAAC PDF & page student strength (within remaining budget).
-		enrichStudentStrengthFromNIRF(ctx, l, html+"\n"+strengthBlob, pageURL, fetch)
+		// 6) Remaining-budget NIRF pass only if still unverified (about pages may add PDFs).
+		if ctx.Err() == nil {
+			if ss := readStudentStrength(l); ss.Status != StudentStrengthVerified {
+				enrichStudentStrengthFromNIRF(ctx, l, html+"\n"+strengthBlob, pageURL, fetch)
+			}
+		}
 	}
 
 	StampERPDetection(l, det, avail)
