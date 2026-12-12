@@ -454,8 +454,12 @@ func ValidateLead(l *Lead) (bool, string) {
 		}
 	}
 	sanitizeSecondaryEmails(l)
+	sanitizeSecondaryPhones(l)
 	sanitizeContactPersonName(l)
 	cleanPhone(l, true)
+	if l.Phone != "" && (isTruncatedPhoneFragment(l.Phone) || !leadweb.IsPlausiblePhone(l.Phone)) {
+		l.Phone = ""
+	}
 	cleanWebsite(l)
 	if profileActive && l.Website != "" {
 		if leadweb.MatchesDomainList(l.Website, p.ExclusionRules.ExcludedDomains) ||
@@ -481,6 +485,52 @@ func ValidateLead(l *Lead) (bool, string) {
 		StampInstitutionStatus(l)
 	}
 	return true, ""
+}
+
+// isTruncatedPhoneFragment rejects regex debris like 001036888 / 010700500 that
+// look digit-ish but are not complete Indian contact numbers.
+func isTruncatedPhoneFragment(phone string) bool {
+	d := onlyDigits(phone)
+	n := len(d)
+	if n == 0 {
+		return true
+	}
+	// International-trunk debris or truncated STD fragments.
+	if strings.HasPrefix(d, "00") {
+		return true
+	}
+	// Bare 8–9 digit strings starting with 0 are almost always truncated landlines
+	// (full STD+number is typically 10–11 digits).
+	if n >= 8 && n <= 9 && d[0] == '0' {
+		return true
+	}
+	if !leadweb.IsPlausiblePhone(phone) {
+		return true
+	}
+	return false
+}
+
+// sanitizeSecondaryPhones drops truncated fragments and non-plausible numbers.
+func sanitizeSecondaryPhones(l *Lead) {
+	if l == nil || strings.TrimSpace(l.SecondaryPhones) == "" {
+		return
+	}
+	var keep []string
+	seen := map[string]bool{}
+	primary := onlyDigits(l.Phone)
+	for _, raw := range splitCSVTrim(l.SecondaryPhones) {
+		p := strings.TrimSpace(raw)
+		if p == "" || isTruncatedPhoneFragment(p) {
+			continue
+		}
+		d := onlyDigits(p)
+		if d == "" || seen[d] || (primary != "" && d == primary) {
+			continue
+		}
+		seen[d] = true
+		keep = append(keep, p)
+	}
+	l.SecondaryPhones = strings.Join(keep, ", ")
 }
 
 // sanitizeSecondaryEmails drops npm/CSS/JS version strings and other non-plausible

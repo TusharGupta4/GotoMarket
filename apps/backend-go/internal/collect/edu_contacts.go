@@ -24,7 +24,7 @@ var institutionalPersonaTitles = []string{
 	"Examination Controller",
 }
 
-// Common official administration / examination paths on university sites.
+// Common official administration / examination / leadership paths on university sites.
 var institutionalContactPaths = []string{
 	"/",
 	"/contact",
@@ -32,9 +32,15 @@ var institutionalContactPaths = []string{
 	"/contacts",
 	"/administration",
 	"/administrators",
+	"/administrative-setup",
+	"/leadership",
+	"/governance",
+	"/key-officials",
+	"/key-functionaries",
 	"/officers",
 	"/office-bearers",
 	"/authorities",
+	"/our-team",
 	"/examination",
 	"/examinations",
 	"/examination-cell",
@@ -43,14 +49,26 @@ var institutionalContactPaths = []string{
 	"/coe",
 	"/registrar",
 	"/office-of-the-registrar",
+	"/vice-chancellor",
+	"/vc",
 	"/academics",
 	"/dean-academics",
+	"/iqac",
+	"/it-services",
+	"/computer-centre",
 }
 
+const officerTitleAlt = `Controller of Examinations|Examination Controller|Registrar|Principal|Dean(?:\s+of)?\s+Academics|Vice[\s-]?Chancellor|Pro[\s-]?Vice[\s-]?Chancellor|Head of the Department|HOD|IT Head|Head of IT|Chief Information Officer|CIO`
+
 var (
-	reRoleMailbox = regexp.MustCompile(`(?i)\b((?:coe|controller|registrar|exam(?:ination)?(?:cell|office)?|principal|admissions?|dean|vc|chancellor|hod|admin|info|office)[\w.\-]*)@([a-z0-9.\-]+\.[a-z]{2,})\b`)
-	reNamedOfficer = regexp.MustCompile(`(?i)((?:dr\.?|prof\.?|mr\.?|ms\.?|mrs\.?)\s+)([A-Z][a-z]{1,20}(?:\s+[A-Z][a-z\.]{1,20}){0,2})\s*[,:\-–—]\s*(Controller of Examinations|Registrar|Principal|Dean(?:\s+of)?\s+Academics|Vice[\s-]?Chancellor|Head of the Department|HOD|Examination Controller)`)
-	rePDFHref      = regexp.MustCompile(`(?i)href=["']([^"']+\.pdf[^"']*)["']`)
+	reRoleMailbox = regexp.MustCompile(`(?i)\b((?:coe|controller|registrar|exam(?:ination)?(?:cell|office)?|principal|admissions?|dean|vc|chancellor|hod|admin|info|office|it\.?head|cio)[\w.\-]*)@([a-z0-9.\-]+\.[a-z]{2,})\b`)
+	// "Dr. Anita Sharma, Registrar"
+	reNamedOfficer = regexp.MustCompile(`(?i)((?:dr\.?|prof\.?|mr\.?|ms\.?|mrs\.?)\s+)([A-Z][a-z]{1,20}(?:\s+[A-Z][a-z\.]{1,20}){0,2})\s*[,:\-–—]\s*(` + officerTitleAlt + `)`)
+	// "Registrar: Dr. Anita Sharma"
+	reRoleThenName = regexp.MustCompile(`(?i)(` + officerTitleAlt + `)\s*[:\-–—]\s*((?:dr\.?|prof\.?|mr\.?|ms\.?|mrs\.?)?\s*[A-Z][a-z]{1,20}(?:\s+[A-Z][a-z\.]{1,20}){0,2})`)
+	// "Controller of Examinations: 0755-2491052"
+	reRoleThenPhone = regexp.MustCompile(`(?i)(` + officerTitleAlt + `)\s*[:\-–—,]?\s*(?:ph(?:one)?|tel(?:ephone)?|mob(?:ile)?)?\s*[:\-]?\s*(\+?\d[\d\s\-()]{7,18}\d)`)
+	rePDFHref       = regexp.MustCompile(`(?i)href=["']([^"']+\.pdf[^"']*)["']`)
 )
 
 // InstitutionalContact is one role mailbox or named officer with provenance.
@@ -72,7 +90,7 @@ func DiscoverInstitutionalContacts(ctx context.Context, fetch func(context.Conte
 		return nil
 	}
 	if maxPages <= 0 {
-		maxPages = 8
+		maxPages = 14
 	}
 	var out []InstitutionalContact
 	seenEmail := map[string]bool{}
@@ -186,6 +204,47 @@ func ExtractInstitutionalContacts(html, sourceURL string) []InstitutionalContact
 			Quote:     trimQuote(m[0], 160),
 		})
 	}
+	for _, m := range reRoleThenName.FindAllStringSubmatch(text, -1) {
+		if len(m) < 3 {
+			continue
+		}
+		title := strings.TrimSpace(m[1])
+		name := strings.TrimSpace(m[2])
+		key := strings.ToLower(name + "|" + title)
+		if name == "" || seen[key] || !looksLikePersonOfficerName(name) {
+			continue
+		}
+		seen[key] = true
+		out = append(out, InstitutionalContact{
+			Name:      name,
+			Title:     title,
+			Persona:   normalizePersona(title),
+			SourceURL: sourceURL,
+			Quote:     trimQuote(m[0], 160),
+		})
+	}
+	for _, m := range reRoleThenPhone.FindAllStringSubmatch(text, -1) {
+		if len(m) < 3 {
+			continue
+		}
+		title := strings.TrimSpace(m[1])
+		phone := strings.TrimSpace(m[2])
+		if !leadweb.IsPlausiblePhone(phone) || isTruncatedPhoneFragment(phone) {
+			continue
+		}
+		key := strings.ToLower("phone|" + title + "|" + onlyDigits(phone))
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, InstitutionalContact{
+			Title:     title,
+			Phone:     phone,
+			Persona:   normalizePersona(title),
+			SourceURL: sourceURL,
+			Quote:     trimQuote(m[0], 160),
+		})
+	}
 	return out
 }
 
@@ -215,9 +274,27 @@ func ApplyInstitutionalContacts(l *Lead, contacts []InstitutionalContact) {
 			l.EmailProvider = "official_website"
 			l.EmailConfidence = "website_verified"
 		}
-		if c.Phone != "" && l.Phone == "" {
-			l.Phone = c.Phone
-			l.PhoneProvider = "official_website"
+		if c.Phone != "" && leadweb.IsPlausiblePhone(c.Phone) && !isTruncatedPhoneFragment(c.Phone) {
+			if l.Phone == "" {
+				l.Phone = c.Phone
+				l.PhoneProvider = "official_website"
+			} else if !samePhoneDigits(l.Phone, c.Phone) && !strings.Contains(l.SecondaryPhones, c.Phone) {
+				if l.SecondaryPhones != "" {
+					l.SecondaryPhones += ", " + c.Phone
+				} else {
+					l.SecondaryPhones = c.Phone
+				}
+			}
+			recordContactProvenance(l, "phones", leadweb.ContactEvidence{
+				Value:     c.Phone,
+				SourceURL: c.SourceURL,
+				Method:    "edu_role_phone",
+			})
+			if c.Persona != "" || c.Title != "" {
+				setLeadFieldProvenance(l, map[string]any{
+					"role_phone_tags": appendRolePhoneTag(parseFieldProvenance(l.FieldProvenance), c.Phone, or(c.Title, c.Persona), c.SourceURL),
+				})
+			}
 		}
 		// Only stamp named officers into decision_makers / contact_person.
 		// Role mailboxes alone must not block LinkedIn/crosslink person enrichment.
@@ -287,8 +364,24 @@ func enrichEducationalInstitutionContacts(ctx context.Context, j *job, l *Lead) 
 	if home, ok := fetch(ctx, site, 10*time.Second); ok && strings.TrimSpace(home) != "" {
 		ApplyHigherEdFingerprint(l, home, site, pageFetch)
 	}
-	contacts := DiscoverInstitutionalContacts(ctx, fetch, site, 8)
+	contacts := DiscoverInstitutionalContacts(ctx, fetch, site, 14)
 	ApplyInstitutionalContacts(l, contacts)
+	sanitizeSecondaryPhones(l)
+	stampPhoneClassification(l)
+}
+
+func appendRolePhoneTag(prov map[string]any, phone, role, sourceURL string) []any {
+	var tags []any
+	if existing, ok := prov["role_phone_tags"].([]any); ok {
+		tags = append(tags, existing...)
+	}
+	tags = append(tags, map[string]any{
+		"phone":      phone,
+		"role":       role,
+		"source_url": sourceURL,
+		"kind":       string(leadweb.ClassifyPhone(phone, "IN").Kind),
+	})
+	return tags
 }
 
 func mapRoleMailboxToPersona(local string) string {

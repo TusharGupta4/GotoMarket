@@ -138,6 +138,65 @@ func TestForeignUSEduLeakBlocked(t *testing.T) {
 	}
 }
 
+func TestRolePhoneAndNamedOfficerExtraction(t *testing.T) {
+	html := `<html><body>
+		<p>Registrar: Dr. Anita Sharma</p>
+		<p>Controller of Examinations: 0755-2491052</p>
+		<p>Prof. Ramesh Kumar, Vice Chancellor</p>
+		<p>exam@sample.ac.in</p>
+	</body></html>`
+	contacts := ExtractInstitutionalContacts(html, "https://sample.ac.in/administration")
+	hasRegistrar := false
+	hasCOEPhone := false
+	hasVC := false
+	for _, c := range contacts {
+		if strings.Contains(strings.ToLower(c.Title), "registrar") && strings.Contains(c.Name, "Anita") {
+			hasRegistrar = true
+		}
+		if strings.Contains(strings.ToLower(c.Title), "controller") && c.Phone != "" {
+			hasCOEPhone = true
+		}
+		if strings.Contains(strings.ToLower(c.Title), "vice") && strings.Contains(c.Name, "Ramesh") {
+			hasVC = true
+		}
+	}
+	if !hasRegistrar || !hasCOEPhone || !hasVC {
+		t.Fatalf("expected registrar/COE phone/VC, got %+v", contacts)
+	}
+	l := &Lead{Company: "Sample University", Website: "https://sample.ac.in"}
+	ApplyInstitutionalContacts(l, contacts)
+	if l.Phone == "" || isTruncatedPhoneFragment(l.Phone) {
+		t.Fatalf("role phone not applied, phone=%q", l.Phone)
+	}
+	if l.ContactPerson == "" {
+		t.Fatal("named officer not stamped")
+	}
+}
+
+func TestSanitizeSecondaryPhonesDropsTruncated(t *testing.T) {
+	l := &Lead{
+		Phone:           "0755-4246498",
+		SecondaryPhones: "001036888, 010700500, +91-9876543210, 0755-4246498",
+	}
+	sanitizeSecondaryPhones(l)
+	if strings.Contains(l.SecondaryPhones, "001036888") || strings.Contains(l.SecondaryPhones, "010700500") {
+		t.Fatalf("truncated fragments must drop, got %q", l.SecondaryPhones)
+	}
+	if !strings.Contains(l.SecondaryPhones, "9876543210") {
+		t.Fatalf("valid mobile must remain, got %q", l.SecondaryPhones)
+	}
+	if strings.Contains(onlyDigits(l.SecondaryPhones), onlyDigits(l.Phone)) {
+		t.Fatalf("primary must not duplicate in secondary, got %q", l.SecondaryPhones)
+	}
+}
+
+func TestForeignUSEduHardRejectedMidwestern(t *testing.T) {
+	us := &Lead{Company: "Midwestern Career College", Website: "https://mccollege.edu"}
+	if !isForeignUSEduLeak(us) {
+		t.Fatal("Midwestern Career College .edu must be foreign leak")
+	}
+}
+
 func TestPortalVendorCrawlFromFetch(t *testing.T) {
 	home := `<html><body><a href="https://erp.sample.ac.in/login">ERP Portal</a></body></html>`
 	portal := `<html><body>Powered by MasterSoft ERP</body></html>`

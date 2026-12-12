@@ -64,7 +64,9 @@ var portalHostPrefixes = []string{
 
 var heiAboutPaths = []string{
 	"/about", "/about-us", "/aboutus", "/at-a-glance", "/about-university",
-	"/overview", "/iqac", "/nirf", "/naac", "/mandatory-disclosure",
+	"/university-at-a-glance", "/facts-and-figures", "/facts", "/overview",
+	"/iqac", "/nirf", "/naac", "/mandatory-disclosure", "/disclosures",
+	"/statistics", "/student-strength",
 }
 
 // FingerprintHigherEdTech detects public ERP/LMS/exam portals from HTML + hrefs.

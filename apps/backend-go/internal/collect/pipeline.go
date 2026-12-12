@@ -654,8 +654,17 @@ func (j *job) run(ctx context.Context) error {
 			tr := effectiveLeadProfile(l)
 			sanitizeLeadAgainstPrompt(l, j.query, tr)
 			cleanEmailForProfile(l, tr)
+			sanitizeSecondaryPhones(l)
 			l.Score = leadscore.Score(l, nil)
 			l.ScoreTier = leadscore.Tier(l.Score)
+			// Hard-drop US .edu leakage early (before soft HEI retention paths).
+			if isForeignUSEduLeak(l) {
+				l.Score = 0
+				l.ScoreTier = "unqualified"
+				unq = append(unq, l)
+				rejectedDetails = append(rejectedDetails, dict{{"company", l.Company}, {"reason", "foreign_us_edu"}, {"target_type", or(l.TargetType, "customer")}, {"website", l.Website}})
+				continue
+			}
 			if ok, reason := searchprofile.ValidateEntity(l.Company, l.Website, l.Description, tr); !ok {
 				// Soft entity hygiene failures: keep genuine HEIs as cold/needs_review.
 				if !hardEntityRejectReason(reason) && retainHEIAtSoftReject(l) {
@@ -770,8 +779,21 @@ func (j *job) run(ctx context.Context) error {
 				track = "investor"
 			}
 			if searchprofile.ClassBlocksQualification(oc.Class, track) {
-				l.ScoreTier = "unqualified"
-				targetSummary["qual:class_blocked"]++
+				// Educational HEIs misclassified as irrelevant/directory/gov stay
+				// reviewable instead of hard-dropping (class_blocked false rejects).
+				if track != "investor" && leadwebEduNamed(l) && !isForeignUSEduLeak(l) {
+					l.ScoreTier = "cold"
+					setLeadFieldProvenance(l, map[string]any{
+						"needs_review":        true,
+						"qualification_state": string(leadscore.StateNeedsReview),
+						"class_blocked_soft":  oc.Class,
+						"retained_at_gate":    true,
+					})
+					targetSummary["qual:class_blocked_retained"]++
+				} else {
+					l.ScoreTier = "unqualified"
+					targetSummary["qual:class_blocked"]++
+				}
 			} else if qa.State == leadscore.StateRejected {
 				l.ScoreTier = "unqualified"
 			} else if l.ScoreTier == "unqualified" {
@@ -1770,8 +1792,21 @@ func (j *job) verifySingleProfileWebsite(ctx context.Context, l *Lead) {
 		l.PhoneProvider = "directory_unverified"
 	}
 	if len(sc.Phones) > 1 && l.SecondaryPhones == "" {
-		l.SecondaryPhones = strings.Join(slice(sc.Phones, 1, 3), ", ")
+		var secs []string
+		for _, ph := range slice(sc.Phones, 1, 4) {
+			if isTruncatedPhoneFragment(ph) {
+				continue
+			}
+			secs = append(secs, ph)
+			if len(secs) >= 3 {
+				break
+			}
+		}
+		if len(secs) > 0 {
+			l.SecondaryPhones = strings.Join(secs, ", ")
+		}
 	}
+	sanitizeSecondaryPhones(l)
 	if sc.Social.LinkedIn != "" && !l.HasLinkedin() {
 		l.LinkedinURL = sc.Social.LinkedIn
 	}
@@ -1837,19 +1872,75 @@ func (j *job) verifySingleProfileWebsite(ctx context.Context, l *Lead) {
 }
 
 func stampPhoneClassification(l *Lead) {
-	if l == nil || strings.TrimSpace(l.Phone) == "" {
+	if l == nil {
 		return
 	}
-	pi := leadweb.ClassifyPhone(l.Phone, "IN")
-	setLeadFieldProvenance(l, map[string]any{
-		"phone_classification": map[string]any{
+	patch := map[string]any{}
+	if strings.TrimSpace(l.Phone) != "" {
+		pi := leadweb.ClassifyPhone(l.Phone, "IN")
+		src := "official_contact_page"
+		if strings.EqualFold(l.PhoneProvider, "directory_unverified") || strings.Contains(strings.ToLower(l.Source), "maps") {
+			src = "google_maps"
+		} else if l.PhoneProvider == "official_website" {
+			src = "official_contact_page"
+		}
+		patch["phone_classification"] = map[string]any{
 			"raw":             pi.Raw,
 			"normalized":      pi.Normalized,
 			"national_number": pi.NationalNumber,
 			"country_code":    pi.CountryCode,
 			"kind":            string(pi.Kind),
-		},
-	})
+			"type_label":      phoneKindLabel(pi.Kind),
+			"source_label":    src,
+			"display":         fmt.Sprintf("%s (%s · %s)", l.Phone, phoneKindLabel(pi.Kind), humanPhoneSource(src)),
+		}
+	}
+	if secs := splitCSVTrim(l.SecondaryPhones); len(secs) > 0 {
+		var rows []any
+		for _, ph := range secs {
+			if isTruncatedPhoneFragment(ph) {
+				continue
+			}
+			pi := leadweb.ClassifyPhone(ph, "IN")
+			rows = append(rows, map[string]any{
+				"raw":          ph,
+				"kind":         string(pi.Kind),
+				"type_label":   phoneKindLabel(pi.Kind),
+				"source_label": "official_contact_page",
+				"display":      fmt.Sprintf("%s (%s · Official Site)", ph, phoneKindLabel(pi.Kind)),
+			})
+		}
+		if len(rows) > 0 {
+			patch["secondary_phone_classifications"] = rows
+		}
+	}
+	if len(patch) > 0 {
+		setLeadFieldProvenance(l, patch)
+	}
+}
+
+func phoneKindLabel(k leadweb.PhoneKind) string {
+	switch k {
+	case leadweb.PhoneKindTollFree:
+		return "Toll-Free"
+	case leadweb.PhoneKindLandline:
+		return "Landline"
+	case leadweb.PhoneKindMobile:
+		return "Mobile"
+	default:
+		return "Phone"
+	}
+}
+
+func humanPhoneSource(src string) string {
+	switch src {
+	case "google_maps":
+		return "Google Maps"
+	case "official_contact_page":
+		return "Official Site"
+	default:
+		return src
+	}
 }
 
 func recordContactProvenance(l *Lead, bucket string, evs ...leadweb.ContactEvidence) {

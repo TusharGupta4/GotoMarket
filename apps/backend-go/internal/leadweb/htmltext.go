@@ -244,6 +244,13 @@ func IsPlausiblePhone(phone string) bool {
 	if raw == digits && n == 10 && (digits[0] == '0' || digits[0] == '1') {
 		return false
 	}
+	// Truncated international / STD debris from HTML regex (001036888, 010700500).
+	if strings.HasPrefix(digits, "00") {
+		return false
+	}
+	if n <= 9 && digits[0] == '0' {
+		return false
+	}
 	return true
 }
 
